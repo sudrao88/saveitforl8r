@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, Suspense } from 'react';
-import { Bell, RefreshCw, Sparkles, X } from 'lucide-react';
+import { Bell, RefreshCw, MessageCircleQuestion, X } from 'lucide-react';
 import { App as CapacitorApp, URLOpenListenerEvent } from '@capacitor/app';
 import { isNative } from './services/platform';
 import MemoryCard from './components/MemoryCard';
@@ -1027,7 +1027,7 @@ const AppContent: React.FC = () => {
 
   const assistantFab = (
     <button onClick={handleAssistantOpen} className={`${btn.base} ${btn.fab}`} aria-label="Ask the assistant" title="Ask the assistant">
-      <Sparkles size={22} />
+      <MessageCircleQuestion size={22} />
     </button>
   );
 
