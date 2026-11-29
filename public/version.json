@@ -1,7 +1,7 @@
 {
-  "version": "saveitforl8r-v164",
-  "buildNumber": 164,
-  "buildDate": "2026-11-28T13:49:03.000Z",
+  "version": "saveitforl8r-v165",
+  "buildNumber": 165,
+  "buildDate": "2026-11-29T03:40:09.000Z",
   "minNativeVersion": "1.0.0",
-  "changelog": "Cleaner text boxes: the note bar and the assistant's question box no longer show a scroll bar."
+  "changelog": "The assistant has its own icon now, so it no longer looks like moments."
 }

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Loader2, Sparkles, Square, SquarePen, WifiOff, X } from 'lucide-react';
+import { ArrowUp, Loader2, MessageCircleQuestion, Square, SquarePen, WifiOff, X } from 'lucide-react';
 import { Memory, Attachment, CalendarEvent, TodoItem } from '../types';
 import MemoryPreviewModal from './MemoryPreviewModal';
 import { btn, card, chip, input, overlay, text } from '../styles/design-system';
@@ -201,7 +201,7 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
     <div className={`h-full flex flex-col overflow-hidden bg-(--color-surface-base) ${isDocked ? 'border-l border-(--color-border-default)' : ''}`}>
       {/* Header */}
       <div className="flex-none border-b border-(--color-border-default) px-4 pb-3 pt-[calc(0.75rem+var(--sat))] flex items-center gap-2">
-        <Sparkles size={18} className="text-(--color-accent-hover) shrink-0" />
+        <MessageCircleQuestion size={18} className="text-(--color-accent-hover) shrink-0" />
         <h2 className={`${text.subheading} flex-1`}>Assistant</h2>
         {messages.length > 0 && (
           <button onClick={reset} className={`${btn.base} ${btn.ghost} gap-1.5 text-xs`}>
@@ -217,7 +217,7 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
       <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4" aria-live="polite">
         {isLoaded && messages.length === 0 ? (
           <div className="flex flex-col items-center text-center max-w-sm mx-auto pt-12">
-            <Sparkles size={40} className="text-(--color-text-tertiary) mb-4" />
+            <MessageCircleQuestion size={40} className="text-(--color-text-tertiary) mb-4" />
             <p className={text.body}>
               Ask about anything you've saved. Answers come from your notes first, with general knowledge kept separate.
             </p>
