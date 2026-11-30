@@ -8,7 +8,7 @@ vi.mock('./assistantAttachments', () => ({ readAttachment: vi.fn() }));
 import { postProxy } from './proxyService';
 import { embedTexts } from './geminiService';
 import { readAttachment } from './assistantAttachments';
-import { AssistantCancelledError, buildHistory, MAX_ASSISTANT_STEPS, MAX_ATTACHMENT_READS, MAX_HISTORY_TURNS, runAssistantTurn } from './assistantService';
+import { AssistantCancelledError, buildHistory, MAX_ASSISTANT_STEPS, MAX_ATTACHMENT_READS, MAX_HISTORY_TURNS, MAX_WEB_SEARCHES, runAssistantTurn } from './assistantService';
 
 const post = vi.mocked(postProxy);
 const embed = vi.mocked(embedTexts);
@@ -50,7 +50,7 @@ describe('runAssistantTurn', () => {
 
     const out = await runAssistantTurn({ question: 'Which ramen place did Priya suggest?', history: [], memories: notes, now: new Date(2026, 10, 28) });
 
-    expect(out).toEqual({ answer: 'Ichiran in Shibuya.', beyondNotes: '', sourceIds: ['n1'] });
+    expect(out).toEqual({ answer: 'Ichiran in Shibuya.', beyondNotes: '', sourceIds: ['n1'], webSources: [], webQueries: [] });
     expect(post).toHaveBeenCalledTimes(1);
     expect(post.mock.calls[0][0]).toBe('/api/assistant/step');
     const body = bodyOf(0);
@@ -107,6 +107,91 @@ describe('runAssistantTurn', () => {
     expect(sent).toHaveLength(4);
     expect(sent[0].result).toContain('Ramen 980 yen');
     expect(sent[3].result).toContain('No more files can be opened');
+  });
+
+  it('runs web searches through the web endpoint and returns the pages the answer cites', async () => {
+    const search = { tool: 'web_search', query: 'ichiran shibuya opening hours' };
+    post.mockImplementation(async (path: string, body: any) => {
+      if (path === '/api/assistant/web') {
+        return {
+          text: 'Open 24 hours.',
+          sources: [
+            { title: 'ichiran.com', url: 'https://ichiran.com/shibuya' },
+            { title: 'Unsafe', url: 'javascript:alert(1)' },
+            { title: 'tabelog.com', url: 'https://tabelog.com/x' },
+          ],
+          queries: ['ichiran shibuya hours'],
+        };
+      }
+      return body.step === 1
+        ? { type: 'tools', calls: [search] }
+        : { type: 'answer', answer: 'Priya suggested Ichiran.', beyondNotes: 'It is open 24 hours.', sources: ['n1'], webSources: ['W2', 'W9'] };
+    });
+    const statuses: string[] = [];
+
+    const out = await runAssistantTurn({
+      question: 'Is the ramen place open late?', history: [], memories: notes,
+      now: new Date(2026, 10, 28), onStatus: s => statuses.push(s),
+    });
+
+    const webCall = post.mock.calls.find(c => c[0] === '/api/assistant/web')!;
+    expect(webCall[1]).toEqual({ query: 'ichiran shibuya opening hours', today: '2026-11-28 (Saturday)' });
+    const sent = bodyOf(2).toolResults.find((r: any) => r.tool === 'web_search');
+    expect(sent.result).toContain('Open 24 hours.');
+    expect(sent.result).toContain('[W1] ichiran.com');
+    expect(sent.result).toContain('[W2] tabelog.com');
+    expect(sent.result).not.toContain('https://');
+    expect(out.webSources).toEqual([{ title: 'tabelog.com', url: 'https://tabelog.com/x' }]);
+    expect(out.webQueries).toEqual(['ichiran shibuya hours']);
+    expect(statuses).toContain('Searching the web for “ichiran shibuya opening hours”…');
+  });
+
+  it('credits every page found when the model cites none, and caps searches per question', async () => {
+    const search = { tool: 'web_search', query: 'ramen' };
+    let webCalls = 0;
+    post.mockImplementation(async (path: string, body: any) => {
+      if (path === '/api/assistant/web') {
+        webCalls++;
+        return { text: 'Report.', sources: [{ title: `site${webCalls}`, url: `https://site${webCalls}.example/` }], queries: [] };
+      }
+      return body.step < 3
+        ? { type: 'tools', calls: [search, search] }
+        : { type: 'answer', answer: '', beyondNotes: 'From the web.', sources: [] };
+    });
+
+    const out = await runAssistantTurn({ question: 'Best ramen?', history: [], memories: notes });
+
+    expect(webCalls).toBe(MAX_WEB_SEARCHES);
+    expect(out.webSources.map(s => s.title)).toEqual(['site1', 'site2']);
+    const sent = bodyOf(post.mock.calls.length - 1).toolResults.filter((r: any) => r.tool === 'web_search');
+    expect(sent[1].result).toContain('[W2] site2');
+    expect(sent[sent.length - 1].result).toContain('No more web searches');
+  });
+
+  it('tells the model when a web search fails instead of failing the question', async () => {
+    post.mockImplementation(async (path: string, body: any) => {
+      if (path === '/api/assistant/web') throw new Error('Proxy error 502: {"error":"Web search failed"}');
+      return body.step === 1
+        ? { type: 'tools', calls: [{ tool: 'web_search', query: 'ramen' }] }
+        : { type: 'answer', answer: 'Only your notes.', sources: [] };
+    });
+
+    const out = await runAssistantTurn({ question: 'Best ramen?', history: [], memories: notes });
+
+    expect(out.answer).toBe('Only your notes.');
+    expect(out.webSources).toEqual([]);
+    expect(bodyOf(2).toolResults.find((r: any) => r.tool === 'web_search').result).toContain('web search failed');
+  });
+
+  it('passes a note draft through for the user to approve', async () => {
+    post.mockResolvedValueOnce({
+      type: 'answer', answer: "I've drafted a note.", sources: [],
+      noteDraft: { content: ' Passport expires March 2030 ', tags: ['travel', '', 5] },
+    });
+
+    const out = await runAssistantTurn({ question: 'Note that my passport expires March 2030', history: [], memories: notes });
+
+    expect(out.noteDraft).toEqual({ content: 'Passport expires March 2030', tags: ['travel'] });
   });
 
   it('never runs more than the maximum number of steps', async () => {

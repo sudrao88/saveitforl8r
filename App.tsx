@@ -757,6 +757,11 @@ const AppContent: React.FC = () => {
 
   const handleAssistantOpen = useCallback(() => setIsAssistantOpen(true), []);
   const handleAssistantClose = useCallback(() => setIsAssistantOpen(false), []);
+  // Only called when the user approves a note the assistant drafted.
+  const handleAssistantCreateNote = useCallback(
+    (content: string, tags: string[]) => createMemory(content, [], tags),
+    [createMemory],
+  );
 
   const handleSetView = useCallback((newView: ViewMode) => {
     setView(newView);
@@ -1214,6 +1219,7 @@ const AppContent: React.FC = () => {
               isDocked={isDesktop}
               isAuthenticated={authStatus === 'linked'}
               onSignIn={login}
+              onCreateNote={handleAssistantCreateNote}
               calendarEvents={calendarEvents}
               todoItems={todoItems}
               onViewAttachment={handleViewAttachment}

@@ -108,7 +108,7 @@ export const MAX_ASSISTANT_TOOL_RESULTS = 12;
 export const MAX_ASSISTANT_RESULT_LENGTH = 40_000;
 export const MAX_ASSISTANT_RESULTS_TOTAL = 160_000;
 const MAX_ASSISTANT_ARGS_LENGTH = 400;
-const ASSISTANT_TOOL_NAMES = ['search_notes', 'get_notes', 'list_notes', 'read_attachment'];
+const ASSISTANT_TOOL_NAMES = ['search_notes', 'get_notes', 'list_notes', 'read_attachment', 'web_search'];
 const ASSISTANT_MAX_STEPS = 4;
 
 export const validateAssistantStepInput = (req, res, next) => {
@@ -206,6 +206,19 @@ export const validateAssistantAttachmentInput = (req, res, next) => {
     if (typeof mimeType !== 'string' || !ALLOWED_MIME_TYPES.includes(mimeType))
       return fail(`Unsupported mimeType. Allowed: ${ALLOWED_MIME_TYPES.join(', ')}`);
   }
+
+  next();
+};
+
+/** /api/assistant/web — one Google search the assistant asked for. */
+export const validateAssistantWebInput = (req, res, next) => {
+  const { query, today } = req.body || {};
+  const fail = (error) => res.status(400).json({ error });
+
+  if (typeof query !== 'string' || !query.trim() || query.length > 200)
+    return fail('query is required (max 200 chars)');
+  if (today !== undefined && (typeof today !== 'string' || today.length > 60))
+    return fail('today must be a short string');
 
   next();
 };

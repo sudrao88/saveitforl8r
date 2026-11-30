@@ -12,11 +12,14 @@
  * POST /api/assistant/attachment runs the read_attachment tool: it gets one
  * file of a note (from the user's Drive, or from the app as a fallback), asks
  * Gemini what it says about a question, and returns that text.
+ *
+ * POST /api/assistant/web runs the web_search tool: one Gemini call grounded
+ * with Google Search, returning a short report and the pages it came from.
  */
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateRequest } from '../middleware/auth.js';
-import { validateAssistantStepInput, validateAssistantAttachmentInput, ALLOWED_MIME_TYPES } from '../middleware/validation.js';
+import { validateAssistantStepInput, validateAssistantAttachmentInput, validateAssistantWebInput, ALLOWED_MIME_TYPES } from '../middleware/validation.js';
 import { parseJsonResponse } from '../lib/sanitize.js';
 import { embedTexts } from '../lib/embedding.js';
 import { createConcurrencyLimiter } from '../lib/concurrency.js';
@@ -29,6 +32,9 @@ import {
   ATTACHMENT_SYSTEM_PROMPT,
   buildAttachmentContents,
   normalizeAttachmentText,
+  WEB_SEARCH_SYSTEM_PROMPT,
+  buildWebSearchContents,
+  normalizeWebSearch,
 } from '../lib/assistant.js';
 
 // Primary + fallback + query embedding must fit inside the 60s hosting limit.
@@ -46,6 +52,11 @@ export const ASSISTANT_ATTACHMENTS_PER_MIN = 10;
 // A Drive-fetched note is held in memory (tens of MB), so bound how many
 // reads run at once on one instance.
 const MAX_CONCURRENT_ATTACHMENT_READS = 4;
+
+// Web search: primary + fallback must fit inside the 60s hosting limit.
+const WEB_PRIMARY_TIMEOUT_MS = 30_000;
+const WEB_FALLBACK_TIMEOUT_MS = 20_000;
+export const ASSISTANT_WEB_SEARCHES_PER_MIN = 10;
 
 /** Questions per minute (a question is its first step). */
 export const ASSISTANT_QUESTIONS_PER_MIN = 10;
@@ -253,6 +264,63 @@ export const createAssistantRouter = ({ ai, MODEL_NAME, FALLBACK_MODEL_NAME }) =
         for (const uploaded of uploadedFileNames) {
           ai.files.delete({ name: uploaded }).catch(() => {});
         }
+      }
+    },
+  );
+
+  const webLimiter = rateLimit({ ...limiterOptions, max: ASSISTANT_WEB_SEARCHES_PER_MIN });
+
+  router.post(
+    '/web',
+    authenticateRequest,
+    validateAssistantWebInput,
+    webLimiter,
+    async (req, res) => {
+      const { query, today } = req.body;
+
+      const clientGone = new AbortController();
+      res.on('close', () => { if (!res.writableEnded) clientGone.abort(); });
+
+      const search = async (model, timeoutMs) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
+        const onParentAbort = () => controller.abort();
+        clientGone.signal.addEventListener('abort', onParentAbort);
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: buildWebSearchContents({ query, today }),
+            config: {
+              systemInstruction: WEB_SEARCH_SYSTEM_PROMPT,
+              tools: [{ googleSearch: {} }],
+              thinkingConfig: { thinkingBudget: 0 },
+              abortSignal: controller.signal,
+            },
+          });
+          return normalizeWebSearch(response);
+        } finally {
+          clearTimeout(timeout);
+          clientGone.signal.removeEventListener('abort', onParentAbort);
+        }
+      };
+
+      // The query is not logged: the model writes it after reading notes.
+      console.log(`[Assistant] [${req.requestId}] user=${req.userId} web search`);
+      try {
+        let result;
+        try {
+          result = await search(MODEL_NAME, WEB_PRIMARY_TIMEOUT_MS);
+        } catch (primaryError) {
+          if (clientGone.signal.aborted) return;
+          console.warn(`[Assistant] [${req.requestId}] Web search failed on the primary model: ${primaryError.message}. Trying fallback…`);
+          result = await search(FALLBACK_MODEL_NAME, WEB_FALLBACK_TIMEOUT_MS);
+        }
+        if (clientGone.signal.aborted) return;
+        res.json(result);
+      } catch (error) {
+        if (clientGone.signal.aborted) return;
+        console.error(`[Assistant] [${req.requestId}] Web search failed:`, error.message);
+        res.status(502).json({ error: 'Web search failed' });
       }
     },
   );

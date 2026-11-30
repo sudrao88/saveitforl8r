@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Loader2, MessageCircleQuestion, Square, SquarePen, WifiOff, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, ExternalLink, Globe, Loader2, MessageCircleQuestion, NotebookPen, Search, Square, SquarePen, WifiOff, X } from 'lucide-react';
 import { Memory, Attachment, CalendarEvent, TodoItem } from '../types';
 import MemoryPreviewModal from './MemoryPreviewModal';
 import { btn, card, chip, input, overlay, text } from '../styles/design-system';
@@ -10,6 +10,8 @@ import { useDeferredAutoFocus } from '../hooks/useDeferredAutoFocus';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { AssistantMessage } from '../services/assistantStore';
 import { MAX_QUESTION_LENGTH } from '../services/assistantService';
+import { isSafeWebUrl, WebSource } from '../services/assistantWeb';
+import { AssistantNoteDraft } from '../utils/assistantNote';
 import { noteTitle, formatNoteDate } from '../utils/noteLabels';
 
 interface AssistantPanelProps {
@@ -19,6 +21,8 @@ interface AssistantPanelProps {
   isDocked: boolean;
   isAuthenticated: boolean;
   onSignIn: () => void;
+  /** Saves a note the user approved from an assistant draft; resolves to its ID. */
+  onCreateNote: (content: string, tags: string[]) => Promise<string>;
   onViewAttachment: (attachment: Attachment, allAttachments: Attachment[]) => void;
   onDelete?: (id: string) => void;
   onEdit?: (memory: Memory) => void;
@@ -85,11 +89,157 @@ const AnswerText: React.FC<{ value: string }> = ({ value }) => {
   );
 };
 
+const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * The notes and web pages behind an answer, collapsed behind one button so
+ * the answer itself stays in view.
+ */
+const AnswerSources: React.FC<{
+  notes: Memory[];
+  webSources: WebSource[];
+  webQueries: string[];
+  onOpenNote: (id: string) => void;
+}> = ({ notes, webSources, webQueries, onOpenNote }) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const panelId = React.useId();
+  if (notes.length === 0 && webSources.length === 0) return null;
+
+  const summary = [
+    notes.length > 0 ? count(notes.length, 'note', 'notes') : null,
+    webSources.length > 0 ? count(webSources.length, 'web page', 'web pages') : null,
+  ].filter(Boolean).join(', ');
+
+  return (
+    <section aria-label="Sources for this answer">
+      <button
+        onClick={() => setIsOpen(open => !open)}
+        aria-expanded={isOpen}
+        aria-controls={panelId}
+        className={btn.outlinedSm}
+      >
+        Sources: {summary}
+        <ChevronDown size={14} className={`transition-transform duration-(--duration-fast) ${isOpen ? 'rotate-180' : ''}`} />
+      </button>
+      {isOpen && (
+        <div id={panelId} className="flex flex-col gap-3 mt-3">
+          {notes.length > 0 && (
+            <div>
+              <h4 className={`${text.label} mb-1`}>From your notes</h4>
+              <ul>
+                {notes.map(n => (
+                  <li key={n.id}>
+                    <button onClick={() => onOpenNote(n.id)} className={`${btn.base} ${btn.listRow} py-2`}>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm text-(--color-text-secondary) line-clamp-1">{noteTitle(n)}</p>
+                        <p className={text.caption}>{formatNoteDate(n.timestamp)}</p>
+                      </div>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {webSources.length > 0 && (
+            <div>
+              <h4 className={`${text.label} mb-1`}>From the web</h4>
+              <ul>
+                {webSources.map(s => (
+                  <li key={s.url}>
+                    <a href={s.url} target="_blank" rel="noopener noreferrer" className={`${btn.base} ${btn.listRow} py-2`}>
+                      <Globe size={14} className="text-(--color-text-tertiary) shrink-0" />
+                      <span className="flex-1 min-w-0 text-sm text-(--color-text-secondary) line-clamp-1">{s.title}</span>
+                      <ExternalLink size={12} className="text-(--color-text-tertiary) shrink-0" />
+                    </a>
+                  </li>
+                ))}
+                {webQueries.map(q => (
+                  <li key={q}>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(q)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={`${btn.base} ${btn.listRow} py-2`}
+                    >
+                      <Search size={14} className="text-(--color-text-tertiary) shrink-0" />
+                      <span className="flex-1 min-w-0 text-sm text-(--color-text-tertiary) line-clamp-1">Search Google for “{q}”</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};
+
+/**
+ * A note the assistant drafted. Nothing is saved until the user presses
+ * "Save note"; the assistant has no way to create a note on its own.
+ */
+const NoteDraftCard: React.FC<{
+  draft: AssistantNoteDraft;
+  isSaving: boolean;
+  canView: boolean;
+  onSave: () => Promise<boolean>;
+  onDismiss: () => void;
+  onView: () => void;
+}> = ({ draft, isSaving, canView, onSave, onDismiss, onView }) => {
+  const [failed, setFailed] = useState(false);
+  if (draft.status === 'dismissed') return null;
+  const isSaved = draft.status === 'saved';
+
+  const save = async () => {
+    setFailed(false);
+    setFailed(!(await onSave()));
+  };
+
+  return (
+    <section className={`${card.base} p-3`} aria-label="Note draft">
+      <h4 className={`${text.label} mb-2 flex items-center gap-1.5`}>
+        <NotebookPen size={12} /> {isSaved ? 'Saved note' : 'Note draft'}
+      </h4>
+      <div className="text-sm leading-relaxed text-(--color-text-primary) break-words">
+        <AnswerText value={draft.content} />
+      </div>
+      {draft.tags.length > 0 && (
+        <p className={`${text.caption} mt-2`}>{draft.tags.map(t => `#${t}`).join(' ')}</p>
+      )}
+      <div className="flex items-center gap-2 mt-3">
+        {isSaved ? (
+          <>
+            <p className={`${text.caption} flex-1 flex items-center gap-1.5`}>
+              <Check size={12} className="text-(--color-success)" /> Saved to your notes
+            </p>
+            {canView && (
+              <button onClick={onView} className={`${btn.base} ${btn.secondarySm}`}>View note</button>
+            )}
+          </>
+        ) : (
+          <>
+            <button onClick={save} disabled={isSaving} className={`${btn.base} ${btn.primarySm} gap-1.5`}>
+              {isSaving && <Loader2 size={12} className="animate-spin" />} Save note
+            </button>
+            <button onClick={onDismiss} disabled={isSaving} className={`${btn.base} ${btn.secondarySm}`}>Dismiss</button>
+          </>
+        )}
+      </div>
+      {failed && !isSaved && (
+        <p className="text-xs text-(--color-danger) mt-2" role="alert">Couldn't save the note. Try again.</p>
+      )}
+    </section>
+  );
+};
+
 const AssistantPanel: React.FC<AssistantPanelProps> = ({
-  memories, onClose, isDocked, isAuthenticated, onSignIn,
+  memories, onClose, isDocked, isAuthenticated, onSignIn, onCreateNote,
   onViewAttachment, onDelete, onEdit, onUpdate, onTogglePin, calendarEvents, todoItems,
 }) => {
-  const { messages, status, isBusy, isLoaded, send, stop, reset } = useAssistant(memories);
+  const {
+    messages, status, isBusy, isLoaded, send, stop, reset, saveDraft, dismissDraft, savingDraftId,
+  } = useAssistant(memories, onCreateNote);
   const isOnline = useOnlineStatus();
   const [draft, setDraft] = useState('');
   const [previewMemoryId, setPreviewMemoryId] = useState<string | null>(null);
@@ -161,29 +311,14 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
       );
     }
     const sources = (m.sourceIds || []).map(id => byId.get(id)).filter((n): n is Memory => !!n);
+    const webSources = (m.webSources || []).filter(s => s && isSafeWebUrl(s.url));
+    const draft = m.noteDraft;
     return (
       <div key={m.id} className="flex flex-col gap-3">
         {m.text && (
           <div className={`text-sm leading-relaxed break-words ${m.isError ? 'text-(--color-danger)' : 'text-(--color-text-primary)'}`}>
             <AnswerText value={m.text} />
           </div>
-        )}
-        {sources.length > 0 && (
-          <section aria-label="Notes used for this answer">
-            <h4 className={`${text.label} mb-1`}>From your notes</h4>
-            <ul>
-              {sources.map(n => (
-                <li key={n.id}>
-                  <button onClick={() => setPreviewMemoryId(n.id)} className={`${btn.base} ${btn.listRow} py-2`}>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm text-(--color-text-secondary) line-clamp-1">{noteTitle(n)}</p>
-                      <p className={text.caption}>{formatNoteDate(n.timestamp)}</p>
-                    </div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
         )}
         {m.beyondNotes && (
           <section className={`${card.base} p-3`} aria-label="Beyond your notes">
@@ -193,6 +328,22 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
             </div>
           </section>
         )}
+        {draft && (
+          <NoteDraftCard
+            draft={draft}
+            isSaving={savingDraftId === m.id}
+            canView={!!draft.noteId && byId.has(draft.noteId)}
+            onSave={() => saveDraft(m.id)}
+            onDismiss={() => dismissDraft(m.id)}
+            onView={() => draft.noteId && setPreviewMemoryId(draft.noteId)}
+          />
+        )}
+        <AnswerSources
+          notes={sources}
+          webSources={webSources}
+          webQueries={webSources.length > 0 ? (m.webQueries || []) : []}
+          onOpenNote={setPreviewMemoryId}
+        />
       </div>
     );
   };
@@ -219,7 +370,7 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
           <div className="flex flex-col items-center text-center max-w-sm mx-auto pt-12">
             <MessageCircleQuestion size={40} className="text-(--color-text-tertiary) mb-4" />
             <p className={text.body}>
-              Ask about anything you've saved. Answers come from your notes first, with general knowledge kept separate.
+              Ask about anything you've saved. Answers come from your notes first; I can also check the web, and draft a note for you to save.
             </p>
             <div className="flex flex-wrap justify-center gap-2 mt-6">
               {SUGGESTIONS.map(s => (

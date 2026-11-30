@@ -6,6 +6,7 @@ import {
   runAssistantTurn,
 } from '../services/assistantService';
 import { AssistantMessage, loadConversation, saveConversation } from '../services/assistantStore';
+import { draftToHtml } from '../utils/assistantNote';
 
 const ERROR_TEXT = "Sorry, I couldn't answer that. Check your connection and try again.";
 const RATE_LIMIT_TEXT = "You're asking faster than I can keep up. Give it a minute and try again.";
@@ -15,22 +16,41 @@ const newId = (): string =>
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
+/** What the model is told about a draft it offered in an earlier turn. */
+const draftLine = (m: AssistantMessage): string | null => {
+  if (!m.noteDraft) return null;
+  const state = m.noteDraft.status === 'saved' ? 'saved by the user'
+    : m.noteDraft.status === 'dismissed' ? 'dismissed by the user'
+    : 'not saved yet';
+  return `NOTE DRAFT (${state}):\n${m.noteDraft.content.slice(0, 1500)}`;
+};
+
 const toTurns = (messages: AssistantMessage[]): AssistantTurn[] =>
   messages
     .filter(m => !m.isError)
     .map(m => ({
       role: m.role === 'user' ? 'user' as const : 'model' as const,
-      text: m.role === 'user' ? m.text : [m.text, m.beyondNotes].filter(Boolean).join('\n\n'),
+      text: m.role === 'user' ? m.text : [m.text, m.beyondNotes, draftLine(m)].filter(Boolean).join('\n\n'),
     }));
+
+/** Creates a note from HTML content and tags; resolves to the new note's ID. */
+export type CreateNote = (content: string, tags: string[]) => Promise<string>;
 
 /**
  * State for the notes assistant: the conversation (restored from and saved to
  * this device), the current progress line, and send / stop / reset actions.
+ *
+ * `createNote` is only ever called from saveDraft, i.e. when the user approves
+ * a note the assistant drafted.
  */
-export const useAssistant = (memories: Memory[]) => {
+export const useAssistant = (memories: Memory[], createNote?: CreateNote) => {
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
+  const [savingDraftId, setSavingDraftId] = useState<string | null>(null);
+  const savingRef = useRef(false);
+  const createNoteRef = useRef(createNote);
+  createNoteRef.current = createNote;
 
   // Latest values for use inside async callbacks without re-creating them.
   const messagesRef = useRef(messages);
@@ -83,7 +103,14 @@ export const useAssistant = (memories: Memory[]) => {
         onStatus: setStatus,
         signal: controller.signal,
       });
-      reply({ text: answer.answer, beyondNotes: answer.beyondNotes || undefined, sourceIds: answer.sourceIds });
+      reply({
+        text: answer.answer,
+        beyondNotes: answer.beyondNotes || undefined,
+        sourceIds: answer.sourceIds,
+        webSources: answer.webSources.length > 0 ? answer.webSources : undefined,
+        webQueries: answer.webQueries.length > 0 ? answer.webQueries : undefined,
+        noteDraft: answer.noteDraft,
+      });
     } catch (e) {
       if (!(e instanceof AssistantCancelledError)) {
         console.error('[Assistant] Turn failed', e);
@@ -105,5 +132,38 @@ export const useAssistant = (memories: Memory[]) => {
     commit([]);
   }, [commit]);
 
-  return { messages, status, isBusy: status !== null, isLoaded, send, stop, reset };
+  const updateDraft = useCallback((messageId: string, change: Partial<NonNullable<AssistantMessage['noteDraft']>>) => {
+    commit(messagesRef.current.map(m =>
+      m.id === messageId && m.noteDraft ? { ...m, noteDraft: { ...m.noteDraft, ...change } } : m,
+    ));
+  }, [commit]);
+
+  /** The user approved a draft: create the note. Resolves to false on failure. */
+  const saveDraft = useCallback(async (messageId: string): Promise<boolean> => {
+    const draft = messagesRef.current.find(m => m.id === messageId)?.noteDraft;
+    const create = createNoteRef.current;
+    if (!draft || draft.status === 'saved' || !create || savingRef.current) return false;
+    savingRef.current = true;
+    setSavingDraftId(messageId);
+    try {
+      const noteId = await create(draftToHtml(draft.content), draft.tags);
+      updateDraft(messageId, { status: 'saved', noteId });
+      return true;
+    } catch (e) {
+      console.error('[Assistant] Could not save the drafted note', e);
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSavingDraftId(null);
+    }
+  }, [updateDraft]);
+
+  const dismissDraft = useCallback((messageId: string) => {
+    updateDraft(messageId, { status: 'dismissed' });
+  }, [updateDraft]);
+
+  return {
+    messages, status, isBusy: status !== null, isLoaded, send, stop, reset,
+    saveDraft, dismissDraft, savingDraftId,
+  };
 };

@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   validateAssistantStepInput,
   validateAssistantAttachmentInput,
+  validateAssistantWebInput,
   MAX_ASSISTANT_INLINE_ATTACHMENT_CHARS,
   MAX_ASSISTANT_HISTORY_TURNS,
   MAX_ASSISTANT_QUESTION_LENGTH,
@@ -97,5 +98,32 @@ describe('validateAssistantAttachmentInput', () => {
     const { res, next } = runAtt(body);
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(400);
+  });
+});
+
+describe('validateAssistantWebInput', () => {
+  const runWeb = (body) => {
+    const res = { status: vi.fn().mockReturnThis(), json: vi.fn().mockReturnThis() };
+    const next = vi.fn();
+    validateAssistantWebInput({ body }, res, next);
+    return { res, next };
+  };
+
+  it('accepts a query, with or without the date', () => {
+    expect(runWeb({ query: 'ichiran shibuya opening hours' }).next).toHaveBeenCalled();
+    expect(runWeb({ query: 'ramen', today: '2026-11-30 (Monday)' }).next).toHaveBeenCalled();
+  });
+
+  it('rejects a missing, empty or oversized query and a bad date', () => {
+    for (const body of [undefined, {}, { query: '  ' }, { query: 5 }, { query: 'x'.repeat(201) }, { query: 'ok', today: 'x'.repeat(61) }]) {
+      const { res, next } = runWeb(body);
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(400);
+    }
+  });
+
+  it('accepts web_search results in a step request', () => {
+    const { next } = run({ question: 'hours?', toolResults: [{ tool: 'web_search', args: '"ramen"', result: 'Open late.' }] });
+    expect(next).toHaveBeenCalled();
   });
 });
