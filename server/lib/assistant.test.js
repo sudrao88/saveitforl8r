@@ -9,6 +9,10 @@ import {
   MAX_ASSISTANT_STEPS,
   MAX_CALLS_PER_STEP,
   MAX_GET_NOTE_IDS,
+  MAX_NOTE_DRAFT_TAGS,
+  MAX_WEB_SOURCES,
+  buildWebSearchContents,
+  normalizeWebSearch,
 } from './assistant.js';
 
 describe('normalizeAssistantHistory', () => {
@@ -101,6 +105,7 @@ describe('normalizeAssistantStep', () => {
       answer: 'Priya suggested xIchiran.',
       beyondNotes: 'Ichiran is a ramen chain.',
       sources: ['n1', 'n2'],
+      webSources: [],
     });
   });
 
@@ -109,12 +114,12 @@ describe('normalizeAssistantStep', () => {
       { calls: [{ tool: 'search_notes', query: 'more' }], answer: 'Best I have.', sources: [] },
       { step: MAX_ASSISTANT_STEPS },
     );
-    expect(out).toEqual({ type: 'answer', answer: 'Best I have.', beyondNotes: '', sources: [] });
+    expect(out).toEqual({ type: 'answer', answer: 'Best I have.', beyondNotes: '', sources: [], webSources: [] });
   });
 
   it('falls back to a fixed answer when the model returns nothing usable', () => {
     for (const parsed of [null, {}, { calls: [{ tool: 'nope' }], answer: '' }, { calls: 'x', answer: 5 }]) {
-      expect(normalizeAssistantStep(parsed)).toEqual({ type: 'answer', answer: FALLBACK_ANSWER, beyondNotes: '', sources: [] });
+      expect(normalizeAssistantStep(parsed)).toEqual({ type: 'answer', answer: FALLBACK_ANSWER, beyondNotes: '', sources: [], webSources: [] });
     }
   });
 });
@@ -144,5 +149,83 @@ describe('read_attachment', () => {
   it('sanitizes what the model read', () => {
     expect(normalizeAttachmentText('Notice is <b>60 days</b>.')).toBe('Notice is 60 days.');
     expect(normalizeAttachmentText(undefined)).toBe('The file could not be read.');
+  });
+});
+
+describe('web_search', () => {
+  it('is a valid tool call only with a query', () => {
+    const out = normalizeAssistantStep({
+      calls: [{ tool: 'web_search', query: ' Ichiran Shibuya <b>opening hours</b> ' }, { tool: 'web_search' }],
+    });
+    expect(out).toEqual({ type: 'tools', calls: [{ tool: 'web_search', query: 'Ichiran Shibuya opening hours' }] });
+  });
+
+  it('keeps only well-formed, deduplicated web source IDs on an answer', () => {
+    const out = normalizeAssistantStep({
+      calls: [], answer: '', beyondNotes: 'Open until 6am.', sources: [],
+      webSources: ['W1', '[w2]', 'W1', 'https://evil.example', 7, 'W123'],
+    });
+    expect(out.webSources).toEqual(['W1', 'W2']);
+  });
+
+  it('builds the search request with the date and a sanitized query', () => {
+    const [turn] = buildWebSearchContents({ query: 'ramen\x00 hours', today: '2026-11-30 (Monday)' });
+    expect(turn.parts[0].text).toBe('TODAY: 2026-11-30 (Monday)\n\nQUERY:\nramen hours');
+  });
+
+  it('extracts the report, https sources and the searches that were run', () => {
+    const chunks = [
+      { web: { uri: 'https://example.com/a', title: 'Example <i>A</i>' } },
+      { web: { uri: 'https://example.com/a', title: 'Duplicate' } },
+      { web: { uri: 'http://insecure.example/b', title: 'Insecure' } },
+      { web: { uri: 'javascript:alert(1)', title: 'Bad' } },
+      { web: { uri: 'https://example.org/c' } },
+      { maps: { uri: 'https://maps.example' } },
+      ...Array.from({ length: 10 }, (_, i) => ({ web: { uri: `https://more.example/${i}`, title: `More ${i}` } })),
+    ];
+    const out = normalizeWebSearch({
+      text: 'Ichiran Shibuya is open <b>24 hours</b>.',
+      candidates: [{ groundingMetadata: { groundingChunks: chunks, webSearchQueries: ['ichiran shibuya hours', 'ichiran shibuya hours', 5] } }],
+    });
+    expect(out.text).toBe('Ichiran Shibuya is open 24 hours.');
+    expect(out.sources).toHaveLength(MAX_WEB_SOURCES);
+    expect(out.sources.slice(0, 2)).toEqual([
+      { title: 'Example A', url: 'https://example.com/a' },
+      { title: 'example.org', url: 'https://example.org/c' },
+    ]);
+    expect(out.queries).toEqual(['ichiran shibuya hours']);
+  });
+
+  it('copes with a response that has no grounding', () => {
+    expect(normalizeWebSearch({})).toEqual({ text: 'The web search returned nothing useful.', sources: [], queries: [] });
+  });
+});
+
+describe('noteDraft', () => {
+  it('returns a sanitized draft with cleaned tags alongside the answer', () => {
+    const out = normalizeAssistantStep({
+      calls: [], answer: 'Here is a draft.', sources: [],
+      noteDraft: { content: ' Passport expires <script>x</script>**March 2030** ', tags: ['#Travel', 'travel', 'Docs, ID', '', 4, 'a', 'b', 'c', 'd'] },
+    });
+    expect(out.noteDraft.content).toBe('Passport expires x**March 2030**');
+    expect(out.noteDraft.tags).toHaveLength(MAX_NOTE_DRAFT_TAGS);
+    expect(out.noteDraft.tags.slice(0, 2)).toEqual(['travel', 'docs id']);
+  });
+
+  it('drops an empty or malformed draft', () => {
+    for (const noteDraft of [null, 'save this', {}, { content: '  ' }, { content: 5 }]) {
+      expect(normalizeAssistantStep({ calls: [], answer: 'Hi.', sources: [], noteDraft })).not.toHaveProperty('noteDraft');
+    }
+  });
+
+  it('answers with a short line when the model returns only a draft', () => {
+    const out = normalizeAssistantStep({ calls: [], answer: '', sources: [], noteDraft: { content: 'Buy milk' } });
+    expect(out.answer).toMatch(/drafted a note/);
+    expect(out.noteDraft).toEqual({ content: 'Buy milk', tags: [] });
+  });
+
+  it('never returns a draft while tools are being requested', () => {
+    const out = normalizeAssistantStep({ calls: [{ tool: 'search_notes', query: 'milk' }], noteDraft: { content: 'Buy milk' } });
+    expect(out).toEqual({ type: 'tools', calls: [{ tool: 'search_notes', query: 'milk' }] });
   });
 });

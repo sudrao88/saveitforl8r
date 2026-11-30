@@ -142,5 +142,6 @@ describe('describeToolCall', () => {
     expect(describeToolCall({ tool: 'get_notes', ids: ['a'] })).toBe('Reading a note…');
     expect(describeToolCall({ tool: 'get_notes', ids: ['a', 'b'] })).toBe('Reading 2 notes…');
     expect(describeToolCall({ tool: 'list_notes' })).toBe('Looking through your notes…');
+    expect(describeToolCall({ tool: 'web_search', query: 'ramen hours' })).toBe('Searching the web for “ramen hours”…');
   });
 });

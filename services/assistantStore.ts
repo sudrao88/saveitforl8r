@@ -7,16 +7,24 @@
  */
 import { encryptData, decryptData, EncryptedPayload } from './encryptionService';
 import { storage } from './platform';
+import type { WebSource } from './assistantWeb';
+import type { AssistantNoteDraft } from '../utils/assistantNote';
 
 export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
   /** The question, or the part of the answer drawn from the notes. */
   text: string;
-  /** Additions from general knowledge (assistant messages only). */
+  /** Additions from the web or general knowledge (assistant messages only). */
   beyondNotes?: string;
   /** IDs of the notes the answer relies on (assistant messages only). */
   sourceIds?: string[];
+  /** Web pages `beyondNotes` relies on (assistant messages only). */
+  webSources?: WebSource[];
+  /** The Google searches run for this answer (assistant messages only). */
+  webQueries?: string[];
+  /** A note the assistant offered, and what the user decided. */
+  noteDraft?: AssistantNoteDraft;
   /** True when the turn failed; shown as an error and left out of history. */
   isError?: boolean;
   timestamp: number;

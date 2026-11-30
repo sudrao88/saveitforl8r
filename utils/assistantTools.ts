@@ -4,8 +4,9 @@ import { searchNotes } from './noteSearch';
 
 /**
  * Read-only tools the assistant can ask for. The server decides which tool to
- * call; they all run here, on the device, against the decrypted notes. Only
- * the text these functions return is sent back to the server.
+ * call; the note tools all run here, on the device, against the decrypted
+ * notes. Only the text these functions return is sent back to the server.
+ * (read_attachment and web_search need the network and live in services/.)
  *
  * Pure and deterministic: no DOM, network or storage access.
  */
@@ -14,10 +15,11 @@ export type AssistantToolCall =
   | { tool: 'search_notes'; query: string; queryVector?: number[]; limit?: number }
   | { tool: 'get_notes'; ids: string[] }
   | { tool: 'list_notes'; after?: string; before?: string; tag?: string; type?: string; limit?: number }
-  | { tool: 'read_attachment'; noteId: string; attachment: string; query: string };
+  | { tool: 'read_attachment'; noteId: string; attachment: string; query: string }
+  | { tool: 'web_search'; query: string };
 
 /** Tools answered from the notes already on the device, with no network call. */
-export type LocalToolCall = Exclude<AssistantToolCall, { tool: 'read_attachment' }>;
+export type LocalToolCall = Exclude<AssistantToolCall, { tool: 'read_attachment' | 'web_search' }>;
 
 export interface AssistantToolResult {
   tool: AssistantToolCall['tool'];
@@ -239,6 +241,7 @@ export const appendToolResult = (results: AssistantToolResult[], next: Assistant
 export const describeToolCall = (call: AssistantToolCall): string => {
   if (call.tool === 'search_notes') return `Searching notes for “${clip(call.query, 40)}”…`;
   if (call.tool === 'get_notes') return call.ids.length === 1 ? 'Reading a note…' : `Reading ${call.ids.length} notes…`;
+  if (call.tool === 'web_search') return `Searching the web for “${clip(call.query, 40)}”…`;
   if (call.tool === 'read_attachment') return `Opening ${clip(call.attachment || 'an attachment', 40)}…`;
   return 'Looking through your notes…';
 };

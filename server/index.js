@@ -8,6 +8,7 @@
  *   routes/enrich.js         — /api/enrich + /api/enrich/results
  *   routes/assistant.js      — /api/assistant/step (one step of the notes assistant)
  *                              /api/assistant/attachment (read one file of a note)
+ *                              /api/assistant/web (one Google search for the assistant)
  *   lib/driveNotes.js        — Fetch a note's attachment from the user's Drive
  *   lib/assistant.js         — Assistant prompt, schema, step normalization
  *   routes/moment.js         — /api/moment/embed (intent + term vectors, emoji for moments)
