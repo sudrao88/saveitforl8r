@@ -59,6 +59,16 @@ describe('validateExchangeBody', () => {
     expect(validateExchangeBody({ ...good, redirectUri: 'https://evil.example' }, allowed)).toMatch(/redirectUri/);
   });
 
+  it('accepts the allowed origin with a trailing slash', () => {
+    expect(validateExchangeBody({ ...good, redirectUri: 'https://saveitforl8r.com/' }, allowed)).toBeNull();
+  });
+
+  it('rejects look-alike and non-URL redirect URIs', () => {
+    for (const redirectUri of ['https://saveitforl8r.com.evil.example', 'http://saveitforl8r.com', 'not a url', 'capacitor://localhost']) {
+      expect(validateExchangeBody({ ...good, redirectUri }, allowed)).toMatch(/redirectUri/);
+    }
+  });
+
   it('rejects a malformed verifier or missing code', () => {
     expect(validateExchangeBody({ ...good, codeVerifier: 'short' }, allowed)).toMatch(/codeVerifier/);
     expect(validateExchangeBody({ ...good, code: undefined }, allowed)).toMatch(/code/);

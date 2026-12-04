@@ -16,6 +16,23 @@ const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
 const isTokenString = (value) =>
   typeof value === 'string' && value.length > 0 && value.length <= MAX_TOKEN_FIELD_LENGTH;
 
+// Compared by origin, so a native build whose VITE_APP_URL carries a trailing
+// slash or path is not turned away here. Google still requires an exact match
+// with a registered redirect URI and with the one the code was issued for.
+const originOf = (uri) => {
+  try {
+    return new URL(uri).origin;
+  } catch {
+    return null;
+  }
+};
+
+const isAllowedRedirectUri = (uri, allowed) => {
+  if (typeof uri !== 'string' || uri.length > 2048) return false;
+  const origin = originOf(uri);
+  return origin !== null && origin !== 'null' && allowed.some((a) => originOf(a) === origin);
+};
+
 /** Returns an error message, or null when the exchange request is well formed. */
 export const validateExchangeBody = (body, allowedRedirectUris) => {
   if (!body || typeof body !== 'object') return 'Invalid request body';
@@ -23,9 +40,7 @@ export const validateExchangeBody = (body, allowedRedirectUris) => {
   if (typeof body.codeVerifier !== 'string' || !CODE_VERIFIER_PATTERN.test(body.codeVerifier)) {
     return 'Invalid codeVerifier';
   }
-  if (typeof body.redirectUri !== 'string' || !allowedRedirectUris.includes(body.redirectUri)) {
-    return 'Invalid redirectUri';
-  }
+  if (!isAllowedRedirectUri(body.redirectUri, allowedRedirectUris)) return 'Invalid redirectUri';
   return null;
 };
 
