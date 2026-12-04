@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Memory, EMBEDDING_MODEL_ID } from '../types';
-import { excerptAround, queryTerms, searchNotes, SEARCH_MIN_SIMILARITY } from './noteSearch';
+import { attachmentSnippet, excerptAround, queryTerms, searchNotes, SEARCH_MIN_SIMILARITY } from './noteSearch';
+import { buildKeywordIndex } from './keywordMatching';
 
 const unit = (v: number[]): number[] => {
   const n = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
@@ -112,5 +113,97 @@ describe('excerptAround', () => {
 
   it('returns short text unchanged and strips HTML', () => {
     expect(excerptAround('<p>Hello <b>world</b></p>', ['world'])).toBe('Hello world');
+  });
+});
+
+describe('searchNotes — attachments', () => {
+  const withFile = (id: string, opts: {
+    title?: string; vector?: number[]; fileName?: string; text?: string; chunkVector?: number[]; model?: string;
+  }): Memory => {
+    const m = note(id, { title: opts.title, vector: opts.vector });
+    const text = opts.text || '';
+    m.attachments = opts.fileName ? [{ id: 'a1', type: 'file', mimeType: 'application/pdf', data: '', name: opts.fileName }] : [];
+    m.enrichment = {
+      ...m.enrichment!,
+      embeddingModel: opts.model ?? EMBEDDING_MODEL_ID,
+      ...(text ? { attachmentText: [{ name: opts.fileName || 'scan.pdf', text }] } : {}),
+      ...(opts.chunkVector ? { attachmentChunks: [{ a: 0, s: 0, e: text.length, v: unit(opts.chunkVector) }] } : {}),
+    };
+    return m;
+  };
+
+  it('finds a word that appears only inside an attachment', () => {
+    const notes = [
+      withFile('invoice', { title: 'Plumber visit', text: 'Invoice INV20417 for pipe repair, total 4200' }),
+      note('other', { title: 'Plumbing tips' }),
+    ];
+    expect(searchNotes(notes, 'inv20417').map(r => r.id)).toEqual(['invoice']);
+  });
+
+  it('finds a note by its attachment file name', () => {
+    const notes = [withFile('lease', { title: 'Flat paperwork', fileName: 'rental-agreement.pdf' }), note('x', { title: 'Groceries' })];
+    expect(searchNotes(notes, 'rental agreement').map(r => r.id)).toEqual(['lease']);
+  });
+
+  it('ranks a hit in the note itself above the same hit inside an attachment', () => {
+    const notes = [
+      withFile('file', { title: 'Scanned letter', text: 'Regarding your warranty claim for the dishwasher' }),
+      note('own', { title: 'Dishwasher warranty' }),
+    ];
+    expect(searchNotes(notes, 'warranty').map(r => r.id)).toEqual(['own', 'file']);
+  });
+
+  it('matches by meaning through an attachment passage and reports it', () => {
+    const notes = [
+      withFile('doc', { title: 'Scan', vector: [0, 1, 0], text: 'Coverage for water damage is excluded.', chunkVector: [1, 0, 0] }),
+      note('far', { title: 'Recipe', vector: [0, 0, 1] }),
+    ];
+    const results = searchNotes(notes, 'insurance', [1, 0, 0]);
+    expect(results.map(r => r.id)).toEqual(['doc']);
+    expect(results[0].attachmentPassage).toEqual({ attachment: 0, start: 0, end: 38 });
+  });
+
+  it('does not report a passage when the note itself is the closer match', () => {
+    const notes = [withFile('doc', { title: 'Scan', vector: [1, 0, 0], text: 'Some text here.', chunkVector: unit([1, 1, 0]) })];
+    expect(searchNotes(notes, 'insurance', [1, 0, 0])[0].attachmentPassage).toBeUndefined();
+  });
+
+  it('ignores passage vectors from another embedding model', () => {
+    const notes = [withFile('doc', { title: 'Scan', text: 'Some text here.', chunkVector: [1, 0, 0], model: 'old-model' })];
+    expect(searchNotes(notes, 'insurance', [1, 0, 0])).toEqual([]);
+  });
+
+  it('keeps attachment text out of moment keyword matching', () => {
+    const m = withFile('doc', { title: 'Scan', text: 'espresso machine manual' });
+    const doc = buildKeywordIndex([m]).docs[0];
+    expect(doc.tokenSet.has('espresso')).toBe(false);
+    expect(doc.attachmentTokenSet.has('espresso')).toBe(true);
+  });
+
+  describe('attachmentSnippet', () => {
+    const long = `${'Lorem ipsum dolor sit amet. '.repeat(20)}The policy number is PN88231 as agreed. ${'Trailing words here. '.repeat(20)}`;
+    const m = withFile('doc', { title: 'Scan', fileName: 'policy.pdf', text: long });
+
+    it('excerpts the file around the matching word', () => {
+      const s = attachmentSnippet(m, queryTerms('pn88231'));
+      expect(s?.name).toBe('policy.pdf');
+      expect(s?.excerpt).toContain('PN88231');
+      expect(s!.excerpt.length).toBeLessThan(170);
+    });
+
+    it('names the file when only its name matches', () => {
+      const named = withFile('n', { title: 'Scan', fileName: 'tenancy.pdf', text: 'Nothing relevant in here.' });
+      expect(attachmentSnippet(named, queryTerms('tenancy'))).toEqual({ name: 'tenancy.pdf', excerpt: '' });
+    });
+
+    it('falls back to the passage closest in meaning', () => {
+      const s = attachmentSnippet(m, queryTerms('insurance'), { attachment: 0, start: 560, end: 600 });
+      expect(s).toEqual({ name: 'policy.pdf', excerpt: long.slice(560, 600).trim() });
+    });
+
+    it('is null when no attachment matched', () => {
+      expect(attachmentSnippet(m, queryTerms('insurance'))).toBeNull();
+      expect(attachmentSnippet(note('plain', { title: 'Hi' }), queryTerms('hi'))).toBeNull();
+    });
   });
 });

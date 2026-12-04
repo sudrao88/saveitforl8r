@@ -1,6 +1,6 @@
-import { Memory } from '../types';
+import { EMBEDDING_MODEL_ID, Memory } from '../types';
 import { dot } from '../services/relatedMemories';
-import { buildKeywordIndex, FIELD_WEIGHTS, KeywordIndex, tokenize } from './keywordMatching';
+import { ATTACHMENT_FIELD_WEIGHTS, buildKeywordIndex, FIELD_WEIGHTS, KeywordIndex, tokenize } from './keywordMatching';
 import { noteVector } from './momentMatching';
 
 /**
@@ -14,6 +14,9 @@ import { noteVector } from './momentMatching';
  *
  * Semantic: the query is embedded server-side by the same model as the notes
  * (gemini-embedding-2), and each note's synced vector is compared locally.
+ * Attachments are searched too: their extracted text and file names are
+ * keyword fields, and each embedded passage of that text is compared with the
+ * query, so a note counts as close as its best passage.
  * Short-query-vs-note similarities sit in a narrow band that moves from query
  * to query, so the cutoff is relative to the best match, with an absolute
  * floor.
@@ -63,6 +66,16 @@ export interface SearchResult {
   keywordCoverage: number;
   /** Cosine similarity to the query, when a query vector was available. */
   similarity?: number;
+  /** Set when an attachment passage, not the note itself, was the closest match by meaning. */
+  attachmentPassage?: AttachmentPassage;
+}
+
+/** A passage of one attachment's extracted text. */
+export interface AttachmentPassage {
+  /** Index into enrichment.attachmentText. */
+  attachment: number;
+  start: number;
+  end: number;
 }
 
 /**
@@ -77,15 +90,16 @@ export const queryTerms = (query: string): string[] => {
 
 /** Field-weighted exact and prefix frequencies of one term in one note. */
 const termFrequency = (doc: KeywordIndex['docs'][number], term: string, allowPrefix: boolean): number => {
-  if (!allowPrefix && !doc.tokenSet.has(term)) return 0;
+  if (!allowPrefix && !doc.tokenSet.has(term) && !doc.attachmentTokenSet.has(term)) return 0;
   let tf = 0;
-  for (const f of doc.fields) {
-    const w = FIELD_WEIGHTS[f.name];
-    for (const t of f.tokens) {
+  const count = (tokens: string[], w: number) => {
+    for (const t of tokens) {
       if (t === term) tf += w;
       else if (allowPrefix && t.startsWith(term)) tf += w * PREFIX_WEIGHT;
     }
-  }
+  };
+  for (const f of doc.fields) count(f.tokens, FIELD_WEIGHTS[f.name]);
+  for (const f of doc.attachmentFields) count(f.tokens, ATTACHMENT_FIELD_WEIGHTS[f.name]);
   return tf;
 };
 
@@ -129,16 +143,49 @@ export const keywordSearch = (index: KeywordIndex, terms: string[]): KeywordSear
 export interface SemanticSearchHit {
   id: string;
   similarity: number;
+  /** The attachment passage that produced `similarity`, when it beat the note's own vector. */
+  attachmentPassage?: AttachmentPassage;
 }
 
-/** Notes whose vector is close to the query vector, best first. */
+/**
+ * A note's embedded attachment passages that are safe to compare with a query
+ * vector. Passage vectors are produced together with the note vector, so they
+ * are only trusted while the note's embedding model is the current one.
+ */
+const attachmentChunks = (m: Memory) => {
+  const e = m.enrichment;
+  if (!e || e.embeddingModel !== EMBEDDING_MODEL_ID) return [];
+  const chunks = e.attachmentChunks;
+  const files = e.attachmentText;
+  if (!Array.isArray(chunks) || !Array.isArray(files)) return [];
+  return chunks.filter(
+    c => c && Array.isArray(c.v) && typeof files[c.a]?.text === 'string' &&
+      Number.isInteger(c.s) && Number.isInteger(c.e) && c.s >= 0 && c.e > c.s,
+  );
+};
+
+/**
+ * Notes close to the query vector, best first. A note is as close as the
+ * nearest of its own vector and its attachment passages.
+ */
 export const semanticSearch = (memories: Memory[], queryVector: number[]): SemanticSearchHit[] => {
   const scored: SemanticSearchHit[] = [];
   for (const m of memories) {
+    let similarity = -Infinity;
+    let attachmentPassage: AttachmentPassage | undefined;
     const v = noteVector(m);
-    if (!v || v.length !== queryVector.length) continue;
-    const similarity = dot(queryVector, v);
-    if (similarity >= SEARCH_MIN_SIMILARITY) scored.push({ id: m.id, similarity });
+    if (v && v.length === queryVector.length) similarity = dot(queryVector, v);
+    for (const c of attachmentChunks(m)) {
+      if (c.v.length !== queryVector.length) continue;
+      const s = dot(queryVector, c.v);
+      if (s > similarity) {
+        similarity = s;
+        attachmentPassage = { attachment: c.a, start: c.s, end: c.e };
+      }
+    }
+    if (similarity >= SEARCH_MIN_SIMILARITY) {
+      scored.push(attachmentPassage ? { id: m.id, similarity, attachmentPassage } : { id: m.id, similarity });
+    }
   }
   if (scored.length === 0) return [];
   scored.sort((a, b) => b.similarity - a.similarity || (a.id < b.id ? -1 : 1));
@@ -180,6 +227,7 @@ export const searchNotes = (
   semantic.forEach((hit, rank) => {
     const r = entry(hit.id);
     r.similarity = hit.similarity;
+    if (hit.attachmentPassage) r.attachmentPassage = hit.attachmentPassage;
     r.score += 1 / (RRF_K + rank + 1);
   });
 
@@ -236,4 +284,62 @@ export const wordMatchesTerms = (word: string, terms: string[]): boolean => {
   const t = tokenize(word)[0];
   if (!t) return false;
   return terms.some(term => t === term || (term.length >= MIN_PREFIX_LENGTH && t.startsWith(term)));
+};
+
+export interface AttachmentSnippet {
+  /** File the text comes from. */
+  name: string;
+  /** A short excerpt of the file's text; empty when only the file name matched. */
+  excerpt: string;
+}
+
+/** True when any word of `value` matches one of the query terms. */
+export const textMatchesTerms = (value: string, terms: string[]): boolean =>
+  value.split(/[^\p{L}\p{N}]+/u).some(w => w && wordMatchesTerms(w, terms));
+
+const setHasTerm = (tokens: Set<string>, term: string): boolean => {
+  if (tokens.has(term)) return true;
+  if (term.length < MIN_PREFIX_LENGTH) return false;
+  for (const t of tokens) if (t.startsWith(term)) return true;
+  return false;
+};
+
+/**
+ * Why a note matched through an attachment: the first file whose text (or
+ * name) contains a query word, else the passage that was closest in meaning.
+ * Null when the note has no attachment match to show.
+ */
+export const attachmentSnippet = (
+  m: Memory,
+  terms: string[],
+  passage?: AttachmentPassage,
+  maxLength = 160,
+): AttachmentSnippet | null => {
+  const files = Array.isArray(m.enrichment?.attachmentText) ? m.enrichment!.attachmentText! : [];
+  const doc = buildKeywordIndex([m]).docs[0];
+
+  if (doc && terms.some(t => setHasTerm(doc.attachmentTokenSet, t))) {
+    for (const f of files) {
+      if (!f || typeof f.text !== 'string') continue;
+      const excerpt = excerptAround(f.text, terms, maxLength);
+      if (textMatchesTerms(excerpt, terms)) return { name: f.name || 'Attachment', excerpt };
+    }
+    const named = [...(m.attachments || []).map(a => a?.name), ...files.map(f => f?.name)]
+      .find(n => typeof n === 'string' && textMatchesTerms(n, terms));
+    if (named) return { name: named, excerpt: '' };
+  }
+
+  if (passage) {
+    const f = files[passage.attachment];
+    if (f && typeof f.text === 'string') {
+      const text = f.text.slice(passage.start, passage.end).trim();
+      if (text) {
+        return {
+          name: f.name || 'Attachment',
+          excerpt: text.length > maxLength ? `${text.slice(0, maxLength).trimEnd()}…` : text,
+        };
+      }
+    }
+  }
+  return null;
 };

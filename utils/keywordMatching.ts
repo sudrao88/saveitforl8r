@@ -80,6 +80,18 @@ export const tokenize = (text: string): string[] => {
     .map(stem);
 };
 
+/**
+ * How much a hit inside an attachment counts in note search. Attachment text
+ * is long and incidental, so it counts less than the note's own words; a file
+ * name is short and chosen, so it counts more.
+ */
+export const ATTACHMENT_FIELD_WEIGHTS = {
+  filename: 1.5,
+  attachment: 0.7,
+} as const;
+
+export type AttachmentFieldName = keyof typeof ATTACHMENT_FIELD_WEIGHTS;
+
 /** One note prepared for keyword matching. */
 export interface KeywordDoc {
   id: string;
@@ -88,6 +100,13 @@ export interface KeywordDoc {
   tokenSet: Set<string>;
   /** Weighted token count, for BM25 length normalization. */
   length: number;
+  /**
+   * Attachment file names and extracted text. Kept apart from `fields`, and
+   * out of `tokenSet` and `length`, so Moments keep matching on the note
+   * itself; only note search reads these.
+   */
+  attachmentFields: { name: AttachmentFieldName; tokens: string[] }[];
+  attachmentTokenSet: Set<string>;
 }
 
 export interface KeywordIndex {
@@ -119,6 +138,30 @@ const noteFields = (m: Memory): [FieldName, string][] => {
   ];
 };
 
+/** File names and extracted text of a note's attachments, one segment each. */
+const attachmentFields = (m: Memory): [AttachmentFieldName, string][] => {
+  const out: [AttachmentFieldName, string][] = [];
+  const names = new Set<string>();
+  for (const a of m.attachments || []) {
+    if (a?.name && !names.has(a.name)) {
+      names.add(a.name);
+      out.push(['filename', a.name]);
+    }
+  }
+  const extracted = m.enrichment?.attachmentText;
+  if (Array.isArray(extracted)) {
+    for (const f of extracted) {
+      if (!f || typeof f.text !== 'string') continue;
+      if (typeof f.name === 'string' && f.name && !names.has(f.name)) {
+        names.add(f.name);
+        out.push(['filename', f.name]);
+      }
+      out.push(['attachment', f.text]);
+    }
+  }
+  return out;
+};
+
 export const buildKeywordDoc = (m: Memory): KeywordDoc => {
   const fields: KeywordDoc['fields'] = [];
   const tokenSet = new Set<string>();
@@ -130,7 +173,16 @@ export const buildKeywordDoc = (m: Memory): KeywordDoc => {
     for (const t of tokens) tokenSet.add(t);
     length += tokens.length * FIELD_WEIGHTS[name];
   }
-  return { id: m.id, fields, tokenSet, length };
+
+  const attFields: KeywordDoc['attachmentFields'] = [];
+  const attachmentTokenSet = new Set<string>();
+  for (const [name, text] of attachmentFields(m)) {
+    const tokens = tokenize(text);
+    if (tokens.length === 0) continue;
+    attFields.push({ name, tokens });
+    for (const t of tokens) attachmentTokenSet.add(t);
+  }
+  return { id: m.id, fields, tokenSet, length, attachmentFields: attFields, attachmentTokenSet };
 };
 
 // Notes are replaced (not mutated) when they change, so a prepared doc can be
