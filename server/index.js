@@ -6,6 +6,8 @@
  *   middleware/validation.js — Request input validation
  *   services/gemini.js       — Schemas, prompts, sanitization
  *   routes/enrich.js         — /api/enrich + /api/enrich/results
+ *   routes/auth.js           — /api/auth/token + /api/auth/refresh (Google OAuth calls that need the client secret)
+ *   lib/googleOAuth.js       — Google token endpoint request + validation
  *   routes/assistant.js      — /api/assistant/step (one step of the notes assistant)
  *                              /api/assistant/attachment (read one file of a note)
  *                              /api/assistant/web (one Google search for the assistant)
@@ -24,6 +26,7 @@ import rateLimit from 'express-rate-limit';
 import { GoogleGenAI } from '@google/genai';
 import { Firestore } from '@google-cloud/firestore';
 import { createEnrichRouter } from './routes/enrich.js';
+import { createAuthRouter } from './routes/auth.js';
 import { createAssistantRouter } from './routes/assistant.js';
 import { createEmbedRouter } from './routes/embed.js';
 import { createMomentRouter } from './routes/moment.js';
@@ -47,6 +50,13 @@ const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE
 if (!GOOGLE_CLIENT_ID) {
   console.error('FATAL: GOOGLE_CLIENT_ID environment variable is required for token audience validation');
   process.exit(1);
+}
+
+// The OAuth client secret lives only here. Without it the rest of the API
+// still works; sign-in and token refresh answer 503.
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+if (!GOOGLE_CLIENT_SECRET) {
+  console.error('GOOGLE_CLIENT_SECRET is not set — Google sign-in and token refresh are disabled.');
 }
 
 const MODEL_NAME = 'gemini-4-hydrogen';
@@ -148,6 +158,12 @@ app.get('/health', healthLimiter, async (_req, res) => {
 
 const sharedDeps = { ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter };
 
+app.use('/api/auth', createAuthRouter({
+  clientId: GOOGLE_CLIENT_ID,
+  clientSecret: GOOGLE_CLIENT_SECRET,
+  // The app's redirect URI is always its own origin, which must already be an allowed origin.
+  allowedRedirectUris: allowedOrigins,
+}));
 app.use('/api/enrich', createEnrichRouter(sharedDeps));
 app.use('/api/assistant', createAssistantRouter(sharedDeps));
 app.use('/api/embed', createEmbedRouter(sharedDeps));

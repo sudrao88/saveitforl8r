@@ -5,12 +5,9 @@ import { storage, isNative } from './platform';
 import { Browser } from '@capacitor/browser';
 
 const CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID;
-// SECURITY NOTE (Accepted Risk): The client secret is embedded in the JS bundle at build time.
-// For Google OAuth "Web application" client type, the secret is treated as non-confidential.
-// The PKCE flow protects against authorization code interception. The secret alone cannot be
-// used to impersonate users without a valid auth code + verifier. A future BFF refactor
-// could move token exchange to the server proxy to eliminate this exposure entirely.
-const CLIENT_SECRET = import.meta.env.VITE_GOOGLE_CLIENT_SECRET;
+// The OAuth client secret is NOT in this bundle. Google demands one from a web
+// client even with PKCE, so the code exchange and token refresh go through the
+// server proxy (/api/auth/token, /api/auth/refresh), which holds the secret.
 // The hosted PWA URL is required for Native Auth redirection (Bouncer pattern)
 // because Google only accepts http/https redirect URIs for Web Clients.
 // In native context, window.location.origin is https://localhost (Capacitor),
@@ -23,9 +20,6 @@ const APP_URL = import.meta.env.VITE_APP_URL || PROD_HOSTED_URL;
 if (!CLIENT_ID) {
   console.warn('[Auth] VITE_GOOGLE_CLIENT_ID is not set. Google Drive sync will not work.');
 }
-if (!CLIENT_SECRET) {
-  console.warn('[Auth] VITE_GOOGLE_CLIENT_SECRET is not set. Google Drive sync will not work.');
-}
 
 // `openid` yields an ID token whose `sub` claim is a stable, per-account
 // identifier — used as the GA4 User-ID so the same person is counted once
@@ -33,7 +27,17 @@ if (!CLIENT_SECRET) {
 // NOT request `email`/`profile`: `sub` alone is enough for analytics and
 // avoids handling extra PII.
 const SCOPES = 'openid https://www.googleapis.com/auth/drive.appdata';
-const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
+
+// Not imported from proxyService: that module imports this one.
+const postToProxy = (path: string, payload: Record<string, string>) => {
+  const base = import.meta.env.VITE_PROXY_URL;
+  if (!base) throw new Error('VITE_PROXY_URL is not configured. Set it in your .env file.');
+  return fetch(`${base.replace(/\/+$/, '')}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+};
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 
 // Decode the stable Google account id (`sub`) from an OpenID ID token (JWT).
@@ -60,9 +64,8 @@ const decodeIdTokenSub = (idToken?: string): string | null => {
 
 // Initiate Login Flow (PKCE)
 export const initiateLogin = async () => {
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-    const missing = [!CLIENT_ID && 'VITE_GOOGLE_CLIENT_ID', !CLIENT_SECRET && 'VITE_GOOGLE_CLIENT_SECRET'].filter(Boolean).join(', ');
-    throw new Error(`Google Drive configuration error: ${missing} not set. Check environment variables and Secret Manager.`);
+  if (!CLIENT_ID) {
+    throw new Error('Google Drive configuration error: VITE_GOOGLE_CLIENT_ID not set. Check environment variables and Secret Manager.');
   }
 
   const codeVerifier = generateCodeVerifier();
@@ -115,29 +118,14 @@ const exchangeCodeForToken = async (code: string | null, error: string | null) =
   // Clean up verifier
   await storage.remove('pkce_verifier');
 
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-      const missing = [!CLIENT_ID && 'Client ID', !CLIENT_SECRET && 'Client Secret'].filter(Boolean).join(', ');
-      console.error(`[Auth] Missing ${missing}. Google Web Flow requires both.`);
-      throw new Error(`Configuration Error: Missing ${missing}`);
-  }
-
   const isNativeApp = isNative();
   // We must use the SAME redirect_uri that was used in the initial request
   const REDIRECT_URI = isNativeApp ? APP_URL : window.location.origin;
 
-  const body = new URLSearchParams({
-    client_id: CLIENT_ID,
-    client_secret: CLIENT_SECRET,
-    redirect_uri: REDIRECT_URI,
-    grant_type: 'authorization_code',
+  const res = await postToProxy('/api/auth/token', {
     code,
-    code_verifier: verifier
-  });
-
-  const res = await fetch(TOKEN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body
+    codeVerifier: verifier,
+    redirectUri: REDIRECT_URI
   });
 
   if (!res.ok) {
@@ -208,19 +196,10 @@ const refreshAccessToken = async () => {
   const refreshToken = await getStoredToken('refresh_token');
   if (!refreshToken) throw new Error('No refresh token available');
 
-  const body = new URLSearchParams({
-    client_id: CLIENT_ID,
-    client_secret: CLIENT_SECRET,
-    grant_type: 'refresh_token',
-    refresh_token: refreshToken
-  });
+  const res = await postToProxy('/api/auth/refresh', { refreshToken });
 
-  const res = await fetch(TOKEN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body
-  });
-
+  // The proxy answers 400 only when Google says the refresh token is dead
+  // (invalid_grant). Its own failures are 5xx/429 and must not sign the user out.
   if (!res.ok) {
       if (res.status === 400 || res.status === 401) {
           await clearTokens();

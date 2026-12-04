@@ -54,7 +54,7 @@ steps:
       - '--platform'
       - 'managed'
       - '--allow-unauthenticated'
-      - '--set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,VITE_GOOGLE_CLIENT_ID=VITE_GOOGLE_CLIENT_ID:latest'
+      - '--set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest,VITE_GOOGLE_CLIENT_ID=VITE_GOOGLE_CLIENT_ID:latest,GOOGLE_CLIENT_SECRET=VITE_GOOGLE_CLIENT_SECRET:latest'
       - '--update-env-vars=^##^ALLOWED_ORIGINS=${_APP_URL},${_SERVER_URL},capacitor://localhost,http://localhost,https://localhost'
       - '--port'
       - '8081'
@@ -75,13 +75,14 @@ steps:
   # 4. Build Client (static PWA → dist/)
   # -------------------------------------------------------------------------
   # node_modules is already in /workspace from step 0. Vite inlines the
-  # VITE_* environment variables at build time.
+  # VITE_* environment variables at build time. The OAuth client secret is
+  # deliberately not among them: only the server (step 3) receives it.
   - name: 'node:20'
     id: 'build-client'
     # VITE_GOOGLE_MAPS_API_KEY is the browser key for the Maps JavaScript SDK.
     # It ships in the bundle (restricted by HTTP referrer); Secret Manager just
     # keeps it out of the repo and trigger config.
-    secretEnv: ['VITE_GOOGLE_CLIENT_ID', 'VITE_GOOGLE_CLIENT_SECRET', 'VITE_GOOGLE_MAPS_API_KEY']
+    secretEnv: ['VITE_GOOGLE_CLIENT_ID', 'VITE_GOOGLE_MAPS_API_KEY']
     env:
       - 'VITE_PROXY_URL=${_SERVER_URL}'
       - 'VITE_APP_URL=${_APP_URL}'
@@ -118,8 +119,6 @@ availableSecrets:
   secretManager:
   - versionName: projects/$PROJECT_ID/secrets/VITE_GOOGLE_CLIENT_ID/versions/latest
     env: 'VITE_GOOGLE_CLIENT_ID'
-  - versionName: projects/$PROJECT_ID/secrets/VITE_GOOGLE_CLIENT_SECRET/versions/latest
-    env: 'VITE_GOOGLE_CLIENT_SECRET'
   - versionName: projects/$PROJECT_ID/secrets/VITE_GOOGLE_MAPS_API_KEY/versions/latest
     env: 'VITE_GOOGLE_MAPS_API_KEY'
 

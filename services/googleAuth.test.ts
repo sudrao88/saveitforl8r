@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // Set env vars BEFORE module loading using vi.hoisted
 vi.hoisted(() => {
   process.env.VITE_GOOGLE_CLIENT_ID = 'test-client-id';
-  process.env.VITE_GOOGLE_CLIENT_SECRET = 'test-client-secret';
+  process.env.VITE_PROXY_URL = 'https://proxy.test';
 });
 
 // Mock tokenService before importing googleAuth
@@ -82,6 +82,14 @@ describe('googleAuth', () => {
       await handleAuthCallback();
 
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      // The exchange goes to the proxy and carries no client secret.
+      const [url, init] = (globalThis.fetch as any).mock.calls[0];
+      expect(url).toBe('https://proxy.test/api/auth/token');
+      expect(JSON.parse(init.body)).toEqual({
+        code: 'auth_code_123',
+        codeVerifier: 'mock_verifier',
+        redirectUri: 'http://localhost',
+      });
       expect(storeTokens).toHaveBeenCalledWith(
         'new_access_token',
         expect.any(Number),
@@ -156,6 +164,9 @@ describe('googleAuth', () => {
       await getAuthorizedFetch('https://api.example.com/data');
 
       expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+      const [refreshUrl, refreshInit] = (globalThis.fetch as any).mock.calls[0];
+      expect(refreshUrl).toBe('https://proxy.test/api/auth/refresh');
+      expect(JSON.parse(refreshInit.body)).toEqual({ refreshToken: 'stored_refresh' });
       expect(globalThis.fetch).toHaveBeenLastCalledWith(
         'https://api.example.com/data',
         expect.objectContaining({
@@ -164,6 +175,23 @@ describe('googleAuth', () => {
           }),
         })
       );
+    });
+
+    it('should keep tokens when the proxy itself fails', async () => {
+      (getStoredToken as any)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce('old_refresh');
+      localStorage.setItem('gdrive_linked', 'true');
+
+      globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 502 });
+
+      await expect(
+        getAuthorizedFetch('https://api.example.com/data')
+      ).rejects.toThrow('Token refresh failed');
+
+      expect(clearTokens).not.toHaveBeenCalled();
+      expect(localStorage.getItem('gdrive_linked')).toBe('true');
     });
 
     it('should clear tokens on 401 refresh failure', async () => {

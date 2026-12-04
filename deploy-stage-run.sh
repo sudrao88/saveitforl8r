@@ -28,7 +28,6 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
 
 echo "--- 2. Handling Secrets ---"
 GOOGLE_CLIENT_ID=$(gcloud secrets versions access latest --secret=VITE_GOOGLE_CLIENT_ID)
-GOOGLE_CLIENT_SECRET=$(gcloud secrets versions access latest --secret=VITE_GOOGLE_CLIENT_SECRET)
 
 for REGION in "${REGIONS[@]}"; do
     echo "=========================================="
@@ -50,7 +49,7 @@ for REGION in "${REGIONS[@]}"; do
         --region $REGION \
         --platform managed \
         --allow-unauthenticated \
-        --set-secrets="GEMINI_API_KEY=GEMINI_API_KEY:latest,GOOGLE_CLIENT_ID=VITE_GOOGLE_CLIENT_ID:latest" \
+        --set-secrets="GEMINI_API_KEY=GEMINI_API_KEY:latest,GOOGLE_CLIENT_ID=VITE_GOOGLE_CLIENT_ID:latest,GOOGLE_CLIENT_SECRET=VITE_GOOGLE_CLIENT_SECRET:latest" \
         --port 8081
 
     echo "--- Building & Deploying Client Stage ($REGION) ---"
@@ -61,7 +60,6 @@ steps:
     'build',
     '-t', '\$TAG_NAME',
     '--build-arg', 'VITE_GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID',
-    '--build-arg', 'VITE_GOOGLE_CLIENT_SECRET=$GOOGLE_CLIENT_SECRET',
     '--build-arg', 'VITE_PROXY_URL=$SERVER_STG_URL',
     '.'
   ]

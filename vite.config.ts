@@ -13,7 +13,6 @@ export default defineConfig(({ mode }) => {
     ],
     define: {
       'import.meta.env.VITE_GOOGLE_CLIENT_ID': JSON.stringify(env.VITE_GOOGLE_CLIENT_ID),
-      'import.meta.env.VITE_GOOGLE_CLIENT_SECRET': JSON.stringify(env.VITE_GOOGLE_CLIENT_SECRET),
       'import.meta.env.VITE_PROXY_URL': JSON.stringify(env.VITE_PROXY_URL),
     },
     server: {
