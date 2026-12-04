@@ -41,6 +41,27 @@ export interface LinkPreview {
   description?: string;
 }
 
+/** Readable text of one attachment (OCR / document text), for search. */
+export interface AttachmentText {
+  /** Attachment.id, when the server was given one. */
+  id?: string;
+  /** File name at the time of enrichment. */
+  name: string;
+  /** Whitespace-collapsed plain text, capped server-side. */
+  text: string;
+}
+
+/** One embedded passage of an attachment's text. */
+export interface AttachmentChunk {
+  /** Index into EnrichmentData.attachmentText. */
+  a: number;
+  /** Character range [s, e) of the passage in that attachment's text. */
+  s: number;
+  e: number;
+  /** Unit vector of the passage, from the note embedding model. */
+  v: number[];
+}
+
 export interface EnrichmentData {
   [key: string]: unknown;
   summary: string;
@@ -67,6 +88,11 @@ export interface EnrichmentData {
   // Memories). Unit-normalized vector; synced with the memory, matched locally.
   embedding?: number[];
   embeddingModel?: string;
+
+  // Attachment search data (server-generated at enrichment; see
+  // server/lib/attachmentText.js). Searched on the device, never sent back.
+  attachmentText?: AttachmentText[];
+  attachmentChunks?: AttachmentChunk[];
 
   // Smart enrichment fields (populated based on content classification)
   keyPoints?: string[];

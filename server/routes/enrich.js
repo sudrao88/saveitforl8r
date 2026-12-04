@@ -37,6 +37,7 @@ import {
   embedContents,
   EMBEDDING_MODEL,
 } from '../lib/embedding.js';
+import { buildAttachmentSearchData } from '../lib/attachmentText.js';
 
 /**
  * Set sourceUrl on the enrichment result to the first user-provided URL.
@@ -191,6 +192,12 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
       aiLimiter.run(async () => {
       const startTime = Date.now();
       const parts = [];
+      // Each attachment paired with its Gemini part, for text extraction.
+      const attachmentItems = [];
+      const addAttachmentPart = (att, part) => {
+        parts.push(part);
+        attachmentItems.push({ id: att.id, name: att.name, part });
+      };
       const uploadedFileNames = []; // Track Gemini File API uploads for cleanup
 
       const FILE_API_THRESHOLD = 1_200_000; // Use File API for attachments > 1.2MB base64 chars (matches client CHUNKED_UPLOAD_THRESHOLD)
@@ -199,7 +206,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
         for (const att of attachments) {
           // Case 1: Pre-uploaded via chunked upload — use fileUri directly
           if (att.fileUri) {
-            parts.push({ fileData: { fileUri: att.fileUri, mimeType: att.mimeType } });
+            addAttachmentPart(att, { fileData: { fileUri: att.fileUri, mimeType: att.mimeType } });
             if (att.geminiFileName) uploadedFileNames.push(att.geminiFileName);
             console.log(`[Enrich] [${req.requestId}] Using pre-uploaded file: ${att.fileUri}`);
             continue;
@@ -220,18 +227,25 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
                 config: { mimeType: att.mimeType },
               });
               uploadedFileNames.push(uploadResult.name);
-              parts.push({ fileData: { fileUri: uploadResult.uri, mimeType: att.mimeType } });
+              addAttachmentPart(att, { fileData: { fileUri: uploadResult.uri, mimeType: att.mimeType } });
               console.log(`[Enrich] [${req.requestId}] Uploaded large attachment via File API: ${uploadResult.name} (${base64Data.length} base64 chars)`);
             } catch (uploadErr) {
               console.warn(`[Enrich] [${req.requestId}] File API upload failed, falling back to inlineData:`, uploadErr.message);
-              parts.push({ inlineData: { data: base64Data, mimeType: att.mimeType } });
+              addAttachmentPart(att, { inlineData: { data: base64Data, mimeType: att.mimeType } });
             }
           } else {
             // Small attachment — inline as before
-            parts.push({ inlineData: { data: base64Data, mimeType: att.mimeType } });
+            addAttachmentPart(att, { inlineData: { data: base64Data, mimeType: att.mimeType } });
           }
         }
       }
+
+      // Transcribe the attachments and embed the text in chunks so search can
+      // find words inside files. Runs alongside enrichment and never rejects;
+      // a failure only means the note is searchable by its summary alone.
+      const attachmentSearchPromise = buildAttachmentSearchData(ai, MODEL_NAME, attachmentItems, {
+        log: (msg) => console.warn(`[Enrich] [${req.requestId}] ${msg} (non-fatal)`),
+      });
 
       const detectedUrls = extractUrls(text);
       const hasUrls = detectedUrls.length > 0;
@@ -401,6 +415,8 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
             console.error(`[Enrich] [${req.requestId}] Embedding failed (non-fatal):`, embedErr.message);
           }
 
+          Object.assign(sanitized, await attachmentSearchPromise);
+
           persistEnrichmentResult(memoryId, req.userId, 'completed', sanitized, requestId);
 
           // Schedule a delayed silent push (30s grace period)
@@ -457,6 +473,8 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           // Attach OG preview images (from the parallel fetch started earlier)
           await attachOgPreviews(ogImagePromise, sanitizedFallback, req.requestId);
 
+          Object.assign(sanitizedFallback, await attachmentSearchPromise);
+
           persistEnrichmentResult(memoryId, req.userId, 'completed', sanitizedFallback, requestId);
 
           // Schedule a delayed silent push (30s grace period)
@@ -475,7 +493,9 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           persistEnrichmentResult(memoryId, req.userId, 'failed', null, requestId);
         }
       } finally {
-        // Clean up any files uploaded via Gemini File API (best-effort)
+        // Clean up any files uploaded via Gemini File API (best-effort), once
+        // the attachment transcription that reads them has settled.
+        await attachmentSearchPromise;
         for (const name of uploadedFileNames) {
           ai.files.delete({ name }).catch(() => {});
         }

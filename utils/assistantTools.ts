@@ -107,6 +107,7 @@ export const noteLine = (m: Memory): string => {
 const SKIPPED_FIELDS = new Set([
   'summary', 'embedding', 'embeddingModel', 'suggestedTags', 'places', 'enrichmentStrategy',
   'locationIsRelevant', 'latitude', 'longitude', 'placeId', 'mapsUri', 'audit',
+  'attachmentText', 'attachmentChunks',
 ]);
 
 const label = (key: string): string => key.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase();

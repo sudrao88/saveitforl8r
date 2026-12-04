@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Search, X, Clock, WifiOff, Loader2 } from 'lucide-react';
+import { ArrowLeft, Search, X, Clock, WifiOff, Loader2, Paperclip } from 'lucide-react';
 import { Memory, Attachment, CalendarEvent, TodoItem } from '../types';
 import MemoryPreviewModal from './MemoryPreviewModal';
 import { btn, input, overlay, text } from '../styles/design-system';
@@ -8,7 +8,7 @@ import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
 import { useDeferredAutoFocus } from '../hooks/useDeferredAutoFocus';
 import { useNoteSearch } from '../hooks/useNoteSearch';
 import { noteTitle, formatNoteDate } from '../utils/noteLabels';
-import { excerptAround, wordMatchesTerms } from '../utils/noteSearch';
+import { AttachmentSnippet, SearchResult, attachmentSnippet, excerptAround, textMatchesTerms, wordMatchesTerms } from '../utils/noteSearch';
 import { addRecentSearch, clearRecentSearches, loadRecentSearches, removeRecentSearch } from '../utils/recentSearches';
 
 interface SearchPageProps {
@@ -51,6 +51,17 @@ const resultSnippet = (m: Memory, title: string, terms: string[]): string => {
   if (contentMatches && !summaryMatches) return contentExcerpt;
   if (summary && summary !== title) return summary;
   return contentExcerpt !== title ? contentExcerpt : '';
+};
+
+/**
+ * The file a result matched through, when the note's own title, summary and
+ * text don't contain the query words: the file's matching text, or the
+ * passage closest in meaning. Without it such a result looks unrelated.
+ */
+const resultAttachment = (m: Memory, title: string, terms: string[], r: SearchResult): AttachmentSnippet | null => {
+  const own = [title, m.enrichment?.summary || '', excerptAround(m.content || '', terms)];
+  if (own.some(value => textMatchesTerms(value, terms))) return null;
+  return attachmentSnippet(m, terms, r.attachmentPassage);
 };
 
 const SearchPage: React.FC<SearchPageProps> = ({
@@ -210,7 +221,8 @@ const SearchPage: React.FC<SearchPageProps> = ({
                     const m = byId.get(r.id);
                     if (!m) return null;
                     const title = noteTitle(m);
-                    const snippet = resultSnippet(m, title, terms);
+                    const attachment = resultAttachment(m, title, terms, r);
+                    const snippet = attachment ? '' : resultSnippet(m, title, terms);
                     const type = m.enrichment?.entityContext?.type;
                     return (
                       <li key={r.id}>
@@ -222,6 +234,13 @@ const SearchPage: React.FC<SearchPageProps> = ({
                             <p className="text-sm font-medium text-(--color-text-primary) line-clamp-1">
                               <Highlighted value={title} terms={terms} />
                             </p>
+                            {attachment && (
+                              <p className="text-xs text-(--color-text-secondary) mt-0.5 line-clamp-2">
+                                <Paperclip size={12} className="inline mr-1 text-(--color-text-tertiary)" aria-hidden="true" />
+                                <span className="font-medium"><Highlighted value={attachment.name} terms={terms} /></span>
+                                {attachment.excerpt && <>: <Highlighted value={attachment.excerpt} terms={terms} /></>}
+                              </p>
+                            )}
                             {snippet && (
                               <p className="text-xs text-(--color-text-secondary) mt-0.5 line-clamp-2">
                                 <Highlighted value={snippet} terms={terms} />
