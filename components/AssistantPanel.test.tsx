@@ -132,3 +132,24 @@ describe('AssistantPanel note drafts', () => {
     expect(screen.getByRole('button', { name: /Save note/ })).toBeTruthy();
   });
 });
+
+describe('AssistantPanel copy', () => {
+  it('copies an answer as plain text and confirms it', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    load.mockResolvedValue(answer({ text: '**Ichiran** is the one.\n- Shibuya', beyondNotes: 'Open **24 hours**.' }));
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy answer' }));
+    await screen.findByRole('button', { name: 'Copied' });
+    expect(writeText).toHaveBeenCalledWith('Ichiran is the one.\n- Shibuya\n\nBeyond your notes:\nOpen 24 hours.');
+  });
+
+  it('offers no copy button on an error message', async () => {
+    load.mockResolvedValue(answer({ isError: true }));
+    renderPanel();
+
+    await screen.findByText('Priya suggested Ichiran.');
+    expect(screen.queryByRole('button', { name: 'Copy answer' })).toBeNull();
+  });
+});

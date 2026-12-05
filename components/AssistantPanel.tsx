@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, ExternalLink, Globe, Loader2, MessageCircleQuestion, NotebookPen, Search, Square, SquarePen, WifiOff, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, Copy, ExternalLink, Globe, Loader2, MessageCircleQuestion, NotebookPen, Search, Square, SquarePen, WifiOff, X } from 'lucide-react';
 import { Memory, Attachment, CalendarEvent, TodoItem } from '../types';
 import MemoryPreviewModal from './MemoryPreviewModal';
 import { btn, card, chip, input, overlay, text } from '../styles/design-system';
@@ -85,6 +85,64 @@ const AnswerText: React.FC<{ value: string }> = ({ value }) => {
           </p>
         ),
       )}
+    </div>
+  );
+};
+
+/**
+ * An answer as plain text for the clipboard: the bold markers the panel
+ * renders are dropped, and the part from beyond the notes keeps its label.
+ */
+const answerAsPlainText = (m: AssistantMessage): string => {
+  const plain = (value: string) => value.replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+  return [
+    m.text ? plain(m.text) : '',
+    m.beyondNotes ? `Beyond your notes:\n${plain(m.beyondNotes)}` : '',
+  ].filter(Boolean).join('\n\n');
+};
+
+const copyText = async (value: string): Promise<boolean> => {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    // Older browsers and insecure contexts have no async clipboard.
+    const el = document.createElement('textarea');
+    el.value = value;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    el.remove();
+    return ok;
+  }
+};
+
+/** Copies one answer; the icon confirms for a moment, then resets. */
+const CopyAnswerButton: React.FC<{ message: AssistantMessage }> = ({ message }) => {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const copy = async () => {
+    const ok = await copyText(answerAsPlainText(message));
+    setState(ok ? 'copied' : 'failed');
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState('idle'), 2000);
+  };
+
+  const label = state === 'copied' ? 'Copied' : state === 'failed' ? "Couldn't copy" : 'Copy answer';
+  return (
+    <div className="flex items-center gap-1.5 -ml-2">
+      <button onClick={copy} className={`${btn.base} ${btn.icon}`} aria-label={label} title={label}>
+        {state === 'copied'
+          ? <Check size={16} className="text-(--color-success)" />
+          : <Copy size={16} />}
+      </button>
+      <span className={text.caption} role="status">{state === 'idle' ? '' : label}</span>
     </div>
   );
 };
@@ -344,6 +402,7 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
           webQueries={webSources.length > 0 ? (m.webQueries || []) : []}
           onOpenNote={setPreviewMemoryId}
         />
+        {!m.isError && (m.text || m.beyondNotes) && <CopyAnswerButton message={m} />}
       </div>
     );
   };
