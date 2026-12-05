@@ -1,7 +1,7 @@
 {
-  "version": "saveitforl8r-v167",
-  "buildNumber": 167,
-  "buildDate": "2026-12-04T01:37:49.000Z",
+  "version": "saveitforl8r-v168",
+  "buildNumber": 168,
+  "buildDate": "2026-12-05T07:00:04.000Z",
   "minNativeVersion": "1.0.0",
-  "changelog": "Search now looks inside your attachments: text in photos, screenshots and PDFs of new and edited notes."
+  "changelog": "Copy any assistant answer with one tap. It keeps its bold text and lists when pasted into WhatsApp, mail or documents."
 }

@@ -1,6 +1,6 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Memory } from '../types';
 import { AssistantMessage } from '../services/assistantStore';
 
@@ -130,5 +130,52 @@ describe('AssistantPanel note drafts', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Save note/ }));
     expect((await screen.findByRole('alert')).textContent).toMatch(/Couldn't save/);
     expect(screen.getByRole('button', { name: /Save note/ })).toBeTruthy();
+  });
+});
+
+describe('AssistantPanel copy', () => {
+  const reply = { text: '**Ichiran** is the one.\n• Shibuya <b>', beyondNotes: 'Open **24 hours**.' };
+  const chatText = '*Ichiran* is the one.\n- Shibuya <b>\n\n*Beyond your notes*\nOpen *24 hours*.';
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('copies an answer with WhatsApp formatting and confirms it', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    load.mockResolvedValue(answer(reply));
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy answer' }));
+    await screen.findByRole('button', { name: 'Copied' });
+    expect(writeText).toHaveBeenCalledWith(chatText);
+  });
+
+  it('also offers rich text where the browser supports it', async () => {
+    const parts: Record<string, string> = {};
+    vi.stubGlobal('Blob', class { constructor(public chunks: string[]) {} });
+    vi.stubGlobal('ClipboardItem', class {
+      constructor(items: Record<string, { chunks: string[] }>) {
+        for (const [type, blob] of Object.entries(items)) parts[type] = blob.chunks.join('');
+      }
+    });
+    const write = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { write }, configurable: true });
+    load.mockResolvedValue(answer(reply));
+    renderPanel();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy answer' }));
+    await screen.findByRole('button', { name: 'Copied' });
+    expect(parts['text/plain']).toBe(chatText);
+    expect(parts['text/html']).toBe(
+      '<p><b>Ichiran</b> is the one.</p><ul><li>Shibuya &lt;b&gt;</li></ul><p><b>Beyond your notes</b></p><p>Open <b>24 hours</b>.</p>',
+    );
+  });
+
+  it('offers no copy button on an error message', async () => {
+    load.mockResolvedValue(answer({ isError: true }));
+    renderPanel();
+
+    await screen.findByText('Priya suggested Ichiran.');
+    expect(screen.queryByRole('button', { name: 'Copy answer' })).toBeNull();
   });
 });

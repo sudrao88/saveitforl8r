@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Check, ChevronDown, ExternalLink, Globe, Loader2, MessageCircleQuestion, NotebookPen, Search, Square, SquarePen, WifiOff, X } from 'lucide-react';
+import { ArrowUp, Check, ChevronDown, Copy, ExternalLink, Globe, Loader2, MessageCircleQuestion, NotebookPen, Search, Square, SquarePen, WifiOff, X } from 'lucide-react';
 import { Memory, Attachment, CalendarEvent, TodoItem } from '../types';
 import MemoryPreviewModal from './MemoryPreviewModal';
 import { btn, card, chip, input, overlay, text } from '../styles/design-system';
@@ -85,6 +85,125 @@ const AnswerText: React.FC<{ value: string }> = ({ value }) => {
           </p>
         ),
       )}
+    </div>
+  );
+};
+
+const BULLET = /^[-*•]\s+/;
+
+/**
+ * An answer as text that keeps its formatting when pasted into WhatsApp,
+ * which marks bold with single asterisks and lists with "- ".
+ */
+const answerAsChatText = (m: AssistantMessage): string => {
+  const convert = (value: string) => value
+    .split('\n')
+    .map(line => line.trim().replace(BULLET, '- ').replace(/\*\*([^*]+)\*\*/g, (_, bold: string) => `*${bold.trim()}*`))
+    .join('\n')
+    .trim();
+  return [
+    m.text ? convert(m.text) : '',
+    m.beyondNotes ? `*Beyond your notes*\n${convert(m.beyondNotes)}` : '',
+  ].filter(Boolean).join('\n\n');
+};
+
+const escapeHtml = (value: string): string =>
+  value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/**
+ * The same answer as HTML, for apps that paste rich text (mail, documents).
+ * Everything is escaped first, so only the tags written here can appear.
+ */
+const answerAsHtml = (m: AssistantMessage): string => {
+  const inline = (value: string) => escapeHtml(value).replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  const convert = (value: string) => {
+    const out: string[] = [];
+    let para: string[] = [];
+    let items: string[] = [];
+    const flush = () => {
+      if (para.length) out.push(`<p>${para.join('<br>')}</p>`);
+      if (items.length) out.push(`<ul>${items.map(i => `<li>${i}</li>`).join('')}</ul>`);
+      para = [];
+      items = [];
+    };
+    for (const raw of value.split('\n')) {
+      const line = raw.trim();
+      if (!line) flush();
+      else if (BULLET.test(line)) {
+        if (para.length) flush();
+        items.push(inline(line.replace(BULLET, '')));
+      } else {
+        if (items.length) flush();
+        para.push(inline(line));
+      }
+    }
+    flush();
+    return out.join('');
+  };
+  return [
+    m.text ? convert(m.text) : '',
+    m.beyondNotes ? `<p><b>Beyond your notes</b></p>${convert(m.beyondNotes)}` : '',
+  ].join('');
+};
+
+/**
+ * Puts both forms on the clipboard: chat apps take the plain text, rich-text
+ * editors take the HTML.
+ */
+const copyAnswer = async (m: AssistantMessage): Promise<boolean> => {
+  const value = answerAsChatText(m);
+  try {
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([value], { type: 'text/plain' }),
+        'text/html': new Blob([answerAsHtml(m)], { type: 'text/html' }),
+      })]);
+      return true;
+    }
+  } catch {
+    // Fall through to plain text only.
+  }
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    // Older browsers and insecure contexts have no async clipboard.
+    const el = document.createElement('textarea');
+    el.value = value;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    el.remove();
+    return ok;
+  }
+};
+
+/** Copies one answer; the icon confirms for a moment, then resets. */
+const CopyAnswerButton: React.FC<{ message: AssistantMessage }> = ({ message }) => {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const copy = async () => {
+    const ok = await copyAnswer(message);
+    setState(ok ? 'copied' : 'failed');
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState('idle'), 2000);
+  };
+
+  const label = state === 'copied' ? 'Copied' : state === 'failed' ? "Couldn't copy" : 'Copy answer';
+  return (
+    <div className="flex items-center gap-1.5 -ml-2">
+      <button onClick={copy} className={`${btn.base} ${btn.icon}`} aria-label={label} title={label}>
+        {state === 'copied'
+          ? <Check size={16} className="text-(--color-success)" />
+          : <Copy size={16} />}
+      </button>
+      <span className={text.caption} role="status">{state === 'idle' ? '' : label}</span>
     </div>
   );
 };
@@ -344,6 +463,7 @@ const AssistantPanel: React.FC<AssistantPanelProps> = ({
           webQueries={webSources.length > 0 ? (m.webQueries || []) : []}
           onOpenNote={setPreviewMemoryId}
         />
+        {!m.isError && (m.text || m.beyondNotes) && <CopyAnswerButton message={m} />}
       </div>
     );
   };
