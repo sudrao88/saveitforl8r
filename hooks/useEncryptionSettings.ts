@@ -1,6 +1,7 @@
 
 import { useState, useRef } from 'react';
 import { exportEncryptionKey, restoreEncryptionKey } from '../services/encryptionService';
+import { getEncryptedSample } from '../services/storageService';
 import { downloadBlob } from '../services/downloadService';
 
 export const useEncryptionSettings = () => {
@@ -32,10 +33,12 @@ export const useEncryptionSettings = () => {
       reader.onload = async (e) => {
           const content = e.target?.result as string;
           if (content) {
-              const success = await restoreEncryptionKey(content);
-              if (success) {
+              const result = await restoreEncryptionKey(content, await getEncryptedSample());
+              if (result === 'restored') {
                   alert("Encryption key restored successfully! Please refresh the app.");
                   window.location.reload();
+              } else if (result === 'mismatch') {
+                  alert("This key can't read the notes on this device, so it was not restored. Your current key is unchanged.");
               } else {
                   alert("Invalid key file. Restoration failed.");
               }

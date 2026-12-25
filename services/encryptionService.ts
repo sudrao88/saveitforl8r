@@ -306,13 +306,40 @@ export const exportEncryptionKey = async (): Promise<string> => {
     return jwk ? JSON.stringify(jwk) : '';
 };
 
-// Restores a key from a JSON string.
-// WARNING: This overwrites the existing key. Data encrypted with the old key will be unreadable.
-export const restoreEncryptionKey = async (keyJSON: string): Promise<boolean> => {
+// True when `jwk` decrypts `payload`.
+const keyDecrypts = async (jwk: JsonWebKey, payload: EncryptedPayload): Promise<boolean> => {
+    try {
+        const key = await window.crypto.subtle.importKey('jwk', jwk, { name: ALGO_NAME }, false, ['decrypt']);
+        await window.crypto.subtle.decrypt(
+            { name: ALGO_NAME, iv: base64ToArrayBuffer(payload.iv) },
+            key,
+            base64ToArrayBuffer(payload.cipherText)
+        );
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+export type RestoreKeyResult = 'restored' | 'invalid' | 'mismatch';
+
+// Restores a key from a JSON string, replacing the current key.
+// Pass `sample` (a ciphertext already stored on this device) to have the new
+// key checked first: a key that can't read existing data is rejected with
+// 'mismatch' and the current key is kept, so a wrong file can't lock the
+// user out of their notes.
+export const restoreEncryptionKey = async (keyJSON: string, sample?: EncryptedPayload | null): Promise<RestoreKeyResult> => {
     try {
         const parsed = JSON.parse(keyJSON);
         // Basic validation that it looks like a JWK
-        if (!parsed.kty || !parsed.k || parsed.alg !== 'A256GCM') return false;
+        if (!parsed.kty || !parsed.k || parsed.alg !== 'A256GCM') return 'invalid';
+
+        if (sample && !(await keyDecrypts(parsed, sample))) {
+            // Fine if the current key can't read it either: then this restore
+            // can't make things worse, and may be the user trying keys.
+            const current = await getKeyJWK();
+            if (current && (await keyDecrypts(current, sample))) return 'mismatch';
+        }
 
         await storeKeyJWK(parsed);
         // Invalidate cached key so next operation picks up the new one
@@ -320,10 +347,10 @@ export const restoreEncryptionKey = async (keyJSON: string): Promise<boolean> =>
         cachedJWK = null;
         // Tell worker to clear its cached key too
         postToWorker('clearKey', {}).catch(() => { /* ignore — worker may not be available */ });
-        return true;
+        return 'restored';
     } catch (e) {
         console.error('Invalid key format', e);
-        return false;
+        return 'invalid';
     }
 };
 

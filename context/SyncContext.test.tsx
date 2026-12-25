@@ -1007,6 +1007,163 @@ describe('SyncContext', () => {
     });
   });
 
+  describe('data-loss guards', () => {
+    afterEach(() => {
+      (storageService.getAllMomentsIncludingDeleted as any).mockResolvedValue([]);
+    });
+
+    const runSync = async (result: { current: ReturnType<typeof useSync> }) => {
+      await act(async () => {
+        const syncPromise = result.current.sync();
+        await vi.advanceTimersByTimeAsync(2500);
+        await syncPromise;
+      });
+    };
+
+    it('discards a snapshot built against a different Google account instead of deleting local notes', async () => {
+      mockStorageValues['gdrive_remote_snapshot'] = JSON.stringify({
+        'mem-1': '2024-01-01T00:00:00Z',
+        'mem-2': '2024-01-01T00:00:00Z',
+      });
+      mockStorageValues['gdrive_last_sync_time'] = '5000';
+      mockStorageValues['gdrive_snapshot_owner'] = 'account-a';
+      mockStorageValues['gdrive_user_id'] = 'account-b';
+
+      (storageService.getMemories as any).mockResolvedValue([
+        { id: 'mem-1', content: 'one', timestamp: 1000, tags: [] },
+        { id: 'mem-2', content: 'two', timestamp: 1000, tags: [] },
+      ]);
+      // The newly linked account has one unrelated file.
+      (driveService.listAllFiles as any).mockResolvedValue([
+        { id: 'f-9', name: 'other.json', modifiedTime: '2024-02-01T00:00:00Z' },
+      ]);
+      mockDownloads(new Map([['f-9', { id: 'other', content: 'theirs', timestamp: 500, tags: [] }]]));
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+
+      expect(storageService.deleteMemory).not.toHaveBeenCalled();
+      expect(driveService.uploadMultipleFiles).toHaveBeenCalledWith([
+        expect.objectContaining({ filename: 'mem-1.json' }),
+        expect.objectContaining({ filename: 'mem-2.json' }),
+      ]);
+      expect(mockStorageValues['gdrive_snapshot_owner']).toBe('account-b');
+    });
+
+    it('keeps the snapshot when the same account is linked', async () => {
+      mockStorageValues['gdrive_remote_snapshot'] = JSON.stringify({ 'mem-1': '2024-01-01T00:00:00Z' });
+      mockStorageValues['gdrive_last_sync_time'] = '5000';
+      mockStorageValues['gdrive_snapshot_owner'] = 'account-a';
+      mockStorageValues['gdrive_user_id'] = 'account-a';
+
+      (storageService.getMemories as any).mockResolvedValue([
+        { id: 'mem-1', content: 'one', timestamp: 1000, tags: [] },
+      ]);
+      (driveService.listAllFiles as any).mockResolvedValue([]);
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+
+      // A single remote delete from another device is still honoured.
+      expect(storageService.deleteMemory).toHaveBeenCalledWith('mem-1');
+    });
+
+    it('keeps local data when Drive is empty but several synced items exist locally', async () => {
+      mockStorageValues['gdrive_remote_snapshot'] = JSON.stringify({
+        'mem-1': '2024-01-01T00:00:00Z',
+        'mem-2': '2024-01-01T00:00:00Z',
+        'moment-m1': '2024-01-01T00:00:00Z',
+      });
+      mockStorageValues['gdrive_last_sync_time'] = '5000';
+
+      (storageService.getMemories as any).mockResolvedValue([
+        { id: 'mem-1', content: 'one', timestamp: 1000, tags: [] },
+        { id: 'mem-2', content: 'two', timestamp: 1000, tags: [] },
+      ]);
+      (storageService.getAllMomentsIncludingDeleted as any).mockResolvedValue([
+        { id: 'm1', title: 'Trip', terms: ['trip'], updatedAt: 1000 },
+      ]);
+      (driveService.listAllFiles as any).mockResolvedValue([]);
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+
+      expect(storageService.deleteMemory).not.toHaveBeenCalled();
+      expect(storageService.deleteMomentHard).not.toHaveBeenCalled();
+      const uploaded = (driveService.uploadMultipleFiles as any).mock.calls[0][0].map((u: any) => u.filename);
+      expect(uploaded).toEqual(['mem-1.json', 'mem-2.json', 'moment-m1.json']);
+    });
+
+    it('never uploads or overwrites a note that failed to decrypt', async () => {
+      mockStorageValues['gdrive_remote_snapshot'] = JSON.stringify({});
+      const placeholder = { id: 'bad-1', content: 'Error: Could not decrypt memory.', timestamp: 9000, tags: [], _decryptFailed: true };
+      const localOnlyPlaceholder = { id: 'bad-2', content: 'Error: Could not decrypt memory.', timestamp: 9000, tags: [], _decryptFailed: true };
+      (storageService.getMemories as any).mockResolvedValue([placeholder, localOnlyPlaceholder]);
+      (driveService.listAllFiles as any).mockResolvedValue([
+        { id: 'f-1', name: 'bad-1.json', modifiedTime: '2024-01-01T00:00:00Z' },
+      ]);
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+
+      expect(driveService.downloadFilesStreaming).toHaveBeenCalledWith([], expect.any(Function));
+      expect(driveService.uploadMultipleFiles).toHaveBeenCalledWith([]);
+      expect(storageService.saveMemory).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await result.current.syncFile(placeholder as any);
+      });
+      expect(driveService.uploadFile).not.toHaveBeenCalled();
+    });
+
+    it('records the sync start time, so edits made during a sync count as changed next time', async () => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      (storageService.getMemories as any).mockResolvedValue([]);
+      (driveService.listAllFiles as any).mockImplementation(async () => {
+        now.mockReturnValue(1_060_000); // the sync takes a minute
+        return [];
+      });
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+      now.mockRestore();
+
+      const recorded = Number(mockStorageValues['gdrive_last_sync_time']);
+      expect(recorded).toBeLessThan(1_060_000);
+      expect(recorded).toBeGreaterThanOrEqual(1_000_000);
+    });
+
+    it('uploads a note saved while a full sync is running once that sync finishes', async () => {
+      (storageService.getMemories as any).mockResolvedValue([]);
+      let releaseListing: (files: any[]) => void = () => {};
+      (driveService.listAllFiles as any).mockImplementation(
+        () => new Promise(resolve => { releaseListing = resolve; })
+      );
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+
+      let syncPromise: Promise<void> = Promise.resolve();
+      await act(async () => {
+        syncPromise = result.current.sync();
+        await vi.advanceTimersByTimeAsync(2500); // past the debounce; now blocked on the listing
+      });
+
+      const edited = { id: 'edit-1', content: 'typed during sync', timestamp: 2000, tags: [] };
+      await act(async () => {
+        await result.current.syncFile(edited as any);
+      });
+      expect(driveService.uploadFile).not.toHaveBeenCalled();
+
+      await act(async () => {
+        releaseListing([]);
+        await syncPromise;
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(driveService.uploadFile).toHaveBeenCalledWith('edit-1.json', edited, undefined);
+    });
+  });
+
   describe('periodic sync', () => {
     it('should trigger sync at 5-minute intervals when tab is visible', async () => {
       // Ensure tab is visible

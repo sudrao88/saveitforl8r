@@ -176,24 +176,49 @@ describe('encryptionService', () => {
 
       // Restore the original key
       const success = await restoreEncryptionKey(originalExport);
-      expect(success).toBe(true);
+      expect(success).toBe('restored');
+    });
+
+    it('rejects a key that cannot read existing data and keeps the current key', async () => {
+      const sample = await encryptData({ content: 'existing note' });
+      const currentKey = await exportEncryptionKey();
+
+      const other = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
+      const otherJWK = JSON.stringify(await crypto.subtle.exportKey('jwk', other));
+
+      expect(await restoreEncryptionKey(otherJWK, sample)).toBe('mismatch');
+      expect(await exportEncryptionKey()).toBe(currentKey);
+      expect(await decryptData(sample)).toEqual({ content: 'existing note' });
+    });
+
+    it('accepts a key that reads existing data the current key cannot', async () => {
+      const sample = await encryptData({ content: 'existing note' });
+      const rightKey = await exportEncryptionKey();
+
+      // Device ends up with a different key (e.g. regenerated).
+      _clearCachedKey();
+      Object.keys(mockKeyStore).forEach(k => delete mockKeyStore[k]);
+      await encryptData({ other: true });
+
+      expect(await restoreEncryptionKey(rightKey, sample)).toBe('restored');
+      expect(await decryptData(sample)).toEqual({ content: 'existing note' });
     });
 
     it('should reject invalid JSON', async () => {
       const success = await restoreEncryptionKey('not json');
-      expect(success).toBe(false);
+      expect(success).toBe('invalid');
     });
 
     it('should reject JWK missing required fields', async () => {
       const success = await restoreEncryptionKey(JSON.stringify({ kty: 'oct' }));
-      expect(success).toBe(false);
+      expect(success).toBe('invalid');
     });
 
     it('should reject JWK with wrong algorithm', async () => {
       const success = await restoreEncryptionKey(
         JSON.stringify({ kty: 'oct', k: 'test', alg: 'A128GCM' })
       );
-      expect(success).toBe(false);
+      expect(success).toBe('invalid');
     });
   });
 

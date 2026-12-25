@@ -160,6 +160,31 @@ describe('storageService', () => {
     });
   });
 
+  describe('undecryptable records', () => {
+    it('flags a record that fails to decrypt instead of presenting it as a normal note', async () => {
+      const { decryptBatch } = await import('./encryptionService');
+      (decryptBatch as any).mockResolvedValueOnce([{ id: 'a', error: 'bad key' }]);
+      mockRequest.result = [{ id: 'a', timestamp: 1, encryptedData: { cipherText: 'c', iv: 'i' } }];
+      mockStore.getAll.mockImplementation(() => {
+        setTimeout(() => { if (mockRequest.onsuccess) mockRequest.onsuccess(); }, 0);
+        return mockRequest;
+      });
+
+      const memories = await getMemories();
+      expect(memories[0]._decryptFailed).toBe(true);
+    });
+
+    it('refuses to save a decrypt-failure placeholder over the stored ciphertext', async () => {
+      const placeholder = {
+        id: 'a', timestamp: 1, content: 'Error: Could not decrypt memory.', tags: [],
+        isPinned: true, _decryptFailed: true,
+      } as Memory;
+
+      await expect(saveMemory(placeholder)).rejects.toThrow(/undecryptable/);
+      expect(mockStore.put).not.toHaveBeenCalled();
+    });
+  });
+
   describe('saveMemory', () => {
     it('should encrypt and save a memory', async () => {
       const memory: Memory = { 

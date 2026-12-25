@@ -310,6 +310,8 @@ export const useMemories = () => {
   const handleRetry = useCallback(async (id: string) => {
     const memory = memoriesRef.current.find(m => m.id === id);
     if (!memory) return;
+    // Nothing to enrich: the content is a placeholder for unreadable data.
+    if (memory._decryptFailed) return;
 
     const attachments: Attachment[] = memory.attachments ? [...memory.attachments] : [];
     if (attachments.length === 0 && memory.image) {
