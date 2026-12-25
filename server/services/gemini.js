@@ -4,39 +4,14 @@
  */
 import { Type } from '@google/genai';
 import { sanitizeUserInput, sanitizeString, sanitizeForPromptEmbedding } from '../lib/sanitize.js';
+import { isPublicUrl } from '../lib/ssrf.js';
 
 // --- URL detection and SSRF prevention ---
 
 const URL_REGEX = /https?:\/\/[^\s<>"']+/g;
 
-export const isPublicUrl = (urlString) => {
-  try {
-    const parsed = new URL(urlString);
-    const hostname = parsed.hostname.toLowerCase();
-
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return false;
-    if (hostname.endsWith('.local') || hostname.endsWith('.internal')) return false;
-
-    const ipv4Match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (ipv4Match) {
-      const [, a, b] = ipv4Match.map(Number);
-      if (a === 10) return false;
-      if (a === 172 && b >= 16 && b <= 31) return false;
-      if (a === 192 && b === 168) return false;
-      if (a === 169 && b === 254) return false;
-      if (a === 0) return false;
-      if (a === 127) return false;
-    }
-
-    if (hostname === '169.254.169.254') return false;
-    if (hostname === 'metadata.google.internal') return false;
-
-    return true;
-  } catch {
-    return false;
-  }
-};
+// Re-exported for existing importers; the checks live in lib/ssrf.js.
+export { isPublicUrl };
 
 export const extractUrls = (text) => {
   if (!text) return [];

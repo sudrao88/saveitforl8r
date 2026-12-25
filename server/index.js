@@ -25,9 +25,12 @@ import { createMomentRouter } from './routes/moment.js';
 import { createPushRouter } from './routes/push.js';
 import { createUploadRouter } from './routes/upload.js';
 import { createConcurrencyLimiter } from './lib/concurrency.js';
+import { authenticateRequest } from './middleware/auth.js';
 
 const app = express();
 const PORT = process.env.PORT || 8081;
+const JSON_BODY_LIMIT = '32mb';
+const UNAUTHENTICATED_BODY_LIMIT_BYTES = 1024 * 1024;
 const GEMINI_TIMEOUT_MS = 60_000;
 
 // --- Gemini API setup ---
@@ -103,13 +106,29 @@ app.use(
 );
 
 app.use(compression());
-app.use(express.json({ limit: '75mb' }));
 
 // Attach an anonymous request ID for log correlation
 app.use((req, _res, next) => {
   req.requestId = crypto.randomBytes(8).toString('hex');
   next();
 });
+
+// Don't buffer and parse a large body for a caller we haven't identified:
+// anything past a small size (or of undeclared size) must carry a valid token
+// first. Routes still run authenticateRequest themselves; the token cache
+// makes that second check free.
+app.use((req, res, next) => {
+  const declared = Number(req.headers['content-length']);
+  const hasBody = req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined;
+  if (!hasBody || (Number.isFinite(declared) && declared <= UNAUTHENTICATED_BODY_LIMIT_BYTES)) {
+    return next();
+  }
+  return authenticateRequest(req, res, next);
+});
+
+// Cloud Run rejects request bodies over 32 MB before they reach us, so a
+// higher limit here would only apply to callers that bypass it.
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // --- Health check ---
 

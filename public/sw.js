@@ -21,6 +21,8 @@ const PRECACHE_ASSETS = [
   SCOPE + 'icon.svg',
   SCOPE + 'version.json',
   SCOPE + 'splash.css',
+  SCOPE + 'theme-init.js',
+  SCOPE + 'boot.js',
   SCOPE + 'logo-full.svg',
   SCOPE + 'fonts/ShantellSans-Variable.woff2'
 ];

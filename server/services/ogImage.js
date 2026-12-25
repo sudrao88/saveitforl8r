@@ -2,7 +2,7 @@
  * Open Graph image fetching service — extracts og:image preview images
  * from URLs found in user notes during enrichment.
  */
-import { isPublicUrl } from './gemini.js';
+import { isPublicDestination } from '../lib/ssrf.js';
 
 const MAX_URLS = 3;
 const HTML_FETCH_TIMEOUT_MS = 5_000;
@@ -16,48 +16,74 @@ const USER_AGENT = 'Mozilla/5.0 (compatible; SaveItForL8R/1.0; +https://saveitfo
 const MAX_REDIRECTS = 3;
 
 /**
- * Fetch a URL with manual redirect following, validating each hop against SSRF.
- * Returns the final Response or null if any hop fails validation.
+ * Fetch a URL with manual redirect following, validating each hop against SSRF
+ * (including what the hostname resolves to).
+ *
+ * Returns `{ response, done }`, or null if any hop fails. The timeout covers
+ * every hop AND the body: it keeps running until the caller calls `done()`,
+ * so a server that sends headers and then stalls or streams forever is still
+ * cut off. `outerSignal` lets the caller abort the whole operation.
  */
-const safeFetch = async (url, options, timeoutMs) => {
+const safeFetch = async (url, options, timeoutMs, outerSignal) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const done = () => clearTimeout(timeout);
+  const signal = outerSignal ? AbortSignal.any([controller.signal, outerSignal]) : controller.signal;
+
   let currentUrl = url;
-  for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    if (!isPublicUrl(currentUrl)) {
-      console.warn(`[OG] SSRF blocked: ${currentUrl}`);
-      return null;
-    }
+  try {
+    for (let i = 0; i <= MAX_REDIRECTS; i++) {
+      if (!(await isPublicDestination(currentUrl))) {
+        console.warn(`[OG] SSRF blocked: ${currentUrl}`);
+        done();
+        return null;
+      }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const response = await fetch(currentUrl, {
-        ...options,
-        signal: controller.signal,
-        redirect: 'manual',
-      });
-      clearTimeout(timeout);
+      const response = await fetch(currentUrl, { ...options, signal, redirect: 'manual' });
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
-        if (!location) return null;
-        try {
-          currentUrl = new URL(location, currentUrl).href;
-        } catch {
-          return null;
-        }
+        await response.body?.cancel().catch(() => {});
+        if (!location) break;
+        currentUrl = new URL(location, currentUrl).href;
         continue;
       }
 
-      return response;
-    } catch (err) {
-      clearTimeout(timeout);
-      console.warn(`[OG] Fetch failed for ${currentUrl}: ${err.message}`);
-      return null;
+      return { response, done };
     }
+    console.warn(`[OG] Too many redirects for ${url}`);
+  } catch (err) {
+    console.warn(`[OG] Fetch failed for ${currentUrl}: ${err.message}`);
   }
-  console.warn(`[OG] Too many redirects for ${url}`);
+  done();
   return null;
+};
+
+/**
+ * Read a response body without ever buffering more than `maxBytes`.
+ * Over the cap: returns the first `maxBytes` when `truncate` is set, else null.
+ * The declared Content-Length is not trusted — it can be absent or wrong.
+ */
+export const readBodyCapped = async (response, maxBytes, { truncate = false } = {}) => {
+  if (!response.body) return Buffer.alloc(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+      if (total > maxBytes) {
+        if (!truncate) return null;
+        break;
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).subarray(0, maxBytes);
 };
 
 /**
@@ -116,36 +142,29 @@ const resolveUrl = (imageUrl, pageUrl) => {
  * Fetch the HTML <head> of a page (limited to MAX_HTML_BYTES).
  * Uses safeFetch to validate each redirect hop against SSRF.
  */
-const fetchHtmlHead = async (url) => {
+const fetchHtmlHead = async (url, signal) => {
+  const fetched = await safeFetch(
+    url,
+    { headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' } },
+    HTML_FETCH_TIMEOUT_MS,
+    signal
+  );
+  if (!fetched) return null;
+  const { response, done } = fetched;
   try {
-    const response = await safeFetch(
-      url,
-      { headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' } },
-      HTML_FETCH_TIMEOUT_MS
-    );
-    if (!response || !response.ok) return null;
-
     const contentType = response.headers.get('content-type') || '';
-    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) return null;
-
-    // Read limited bytes using the response body reader
-    const reader = response.body.getReader();
-    const chunks = [];
-    let totalBytes = 0;
-
-    while (totalBytes < MAX_HTML_BYTES) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      totalBytes += value.length;
+    if (!response.ok || (!contentType.includes('text/html') && !contentType.includes('application/xhtml'))) {
+      await response.body?.cancel().catch(() => {});
+      return null;
     }
-    reader.cancel();
 
-    const decoder = new TextDecoder('utf-8', { fatal: false });
-    return decoder.decode(Buffer.concat(chunks).slice(0, MAX_HTML_BYTES));
+    const head = await readBodyCapped(response, MAX_HTML_BYTES, { truncate: true });
+    return new TextDecoder('utf-8', { fatal: false }).decode(head);
   } catch (err) {
     console.warn(`[OG] fetchHtmlHead failed for ${url}: ${err.message}`);
     return null;
+  } finally {
+    done();
   }
 };
 
@@ -153,32 +172,36 @@ const fetchHtmlHead = async (url) => {
  * Fetch an image and convert it to a base64 data URI.
  * Uses safeFetch to validate each redirect hop against SSRF.
  */
-const fetchImageAsBase64 = async (imageUrl) => {
+const fetchImageAsBase64 = async (imageUrl, signal) => {
+  const fetched = await safeFetch(
+    imageUrl,
+    { headers: { 'User-Agent': USER_AGENT } },
+    IMAGE_FETCH_TIMEOUT_MS,
+    signal
+  );
+  if (!fetched) return null;
+  const { response, done } = fetched;
   try {
-    const response = await safeFetch(
-      imageUrl,
-      { headers: { 'User-Agent': USER_AGENT } },
-      IMAGE_FETCH_TIMEOUT_MS
-    );
-    if (!response || !response.ok) return null;
-
     const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!ALLOWED_IMAGE_TYPES.includes(contentType)) return null;
-
     const contentLength = parseInt(response.headers.get('content-length') || '0', 10);
-    if (contentLength > MAX_IMAGE_BYTES) return null;
+    if (!response.ok || !ALLOWED_IMAGE_TYPES.includes(contentType) || contentLength > MAX_IMAGE_BYTES) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
 
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength > MAX_IMAGE_BYTES) return null;
+    // Stops reading at the cap, so an oversized or endless body is never buffered.
+    const bytes = await readBodyCapped(response, MAX_IMAGE_BYTES);
+    if (!bytes) return null;
 
-    const base64 = Buffer.from(arrayBuffer).toString('base64');
     return {
-      dataUri: `data:${contentType};base64,${base64}`,
+      dataUri: `data:${contentType};base64,${bytes.toString('base64')}`,
       mimeType: contentType,
     };
   } catch (err) {
     console.warn(`[OG] fetchImageAsBase64 failed for ${imageUrl}: ${err.message}`);
     return null;
+  } finally {
+    done();
   }
 };
 
@@ -186,18 +209,19 @@ const fetchImageAsBase64 = async (imageUrl) => {
  * Fetch a single URL's Open Graph preview image and metadata.
  * Returns a LinkPreview object or null on failure.
  */
-const fetchSingleOgImage = async (url) => {
+const fetchSingleOgImage = async (url, signal) => {
   try {
-    const html = await fetchHtmlHead(url);
+    const html = await fetchHtmlHead(url, signal);
     if (!html) return null;
 
     const rawImageUrl = findPreviewImageUrl(html);
     if (!rawImageUrl) return null;
 
     const resolvedImageUrl = resolveUrl(rawImageUrl, url);
-    if (!resolvedImageUrl || !isPublicUrl(resolvedImageUrl)) return null;
+    if (!resolvedImageUrl) return null;
 
-    const imageResult = await fetchImageAsBase64(resolvedImageUrl);
+    // safeFetch validates the image URL (and each redirect) before connecting.
+    const imageResult = await fetchImageAsBase64(resolvedImageUrl, signal);
     if (!imageResult) return null;
 
     const preview = {
@@ -231,12 +255,16 @@ export const fetchOgImages = async (urls) => {
 
   const urlsToProcess = urls.slice(0, MAX_URLS);
 
+  // Aborting on the global timeout actually stops the in-flight requests,
+  // instead of abandoning them to keep downloading in the background.
+  const controller = new AbortController();
+  let globalTimer;
   try {
     const results = await Promise.race([
-      Promise.allSettled(urlsToProcess.map(fetchSingleOgImage)),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('OG image fetch global timeout')), GLOBAL_TIMEOUT_MS)
-      ),
+      Promise.allSettled(urlsToProcess.map((url) => fetchSingleOgImage(url, controller.signal))),
+      new Promise((_, reject) => {
+        globalTimer = setTimeout(() => reject(new Error('OG image fetch global timeout')), GLOBAL_TIMEOUT_MS);
+      }),
     ]);
 
     return results
@@ -245,5 +273,8 @@ export const fetchOgImages = async (urls) => {
   } catch (err) {
     console.warn(`[OG] fetchOgImages failed: ${err.message}`);
     return [];
+  } finally {
+    clearTimeout(globalTimer);
+    controller.abort();
   }
 };
