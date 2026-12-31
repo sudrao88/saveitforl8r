@@ -135,3 +135,29 @@ export const processFileInputs = async (files: FileList | File[]): Promise<Proce
 
     return { attachments, rejected };
 };
+
+/** True when an attachment carries neither its bytes nor a File API reference. */
+export const isAttachmentDataMissing = (a: Attachment): boolean => !a.data && !a.fileUri;
+
+/**
+ * Fill in attachment data that is missing from `attachments` using the stored
+ * copy of the same note, matched by attachment id.
+ *
+ * During a Drive sync, cards are shown with their attachment bytes blanked
+ * until the download phase ends. Anything built from such a card (an edit, a
+ * retry) would otherwise write those blanks over the real data. Attachments
+ * the caller removed are not brought back: only entries still in the list are
+ * filled in.
+ */
+export const restoreAttachmentData = (
+    attachments: Attachment[] | undefined,
+    stored: Attachment[] | undefined,
+): Attachment[] | undefined => {
+    if (!attachments || !stored?.length || !attachments.some(isAttachmentDataMissing)) return attachments;
+    const storedById = new Map(stored.map(a => [a.id, a]));
+    return attachments.map(a => {
+        if (!isAttachmentDataMissing(a)) return a;
+        const original = storedById.get(a.id);
+        return original?.data ? { ...a, data: original.data } : a;
+    });
+};

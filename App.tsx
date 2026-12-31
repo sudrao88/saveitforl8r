@@ -54,8 +54,8 @@ import { useDismissOrphanKeyboard } from './hooks/useDismissOrphanKeyboard';
 import { tryBackHandlers } from './hooks/useBackButton';
 import { SyncProvider } from './context/SyncContext';
 import { ThemeProvider } from './context/ThemeContext';
-import { reconcileEmbeddings, ReconcileReport, getMemories as getStoredMemories } from './services/storageService';
-import { ViewMode, Memory, Attachment, Moment, QuickNoteState, CalendarEvent, TodoItem, isMemoryInFlight, isMemoryFailed } from './types';
+import { reconcileEmbeddings, ReconcileReport } from './services/storageService';
+import { ViewMode, Memory, Attachment, Moment, QuickNoteState, CalendarEvent, TodoItem } from './types';
 import { initGA } from './services/analytics';
 import { escapeHtml } from './utils/editorUtils';
 import { resolveLocation } from './utils/locationUtils';
@@ -112,6 +112,7 @@ const AppContent: React.FC = () => {
     upsertMemory,
     handleDelete,
     handleRetry,
+    resumeEnrichments,
     createMemory,
     updateMemory,
     updateMemoryContent,
@@ -430,14 +431,14 @@ const AppContent: React.FC = () => {
 
   const syncRef = useRef(sync);
   const refreshRef = useRef(handleFullRefresh);
-  const handleRetryRef = useRef(handleRetry);
+  const resumeEnrichmentsRef = useRef(resumeEnrichments);
   const topNavInnerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     syncRef.current = sync;
     refreshRef.current = handleFullRefresh;
-    handleRetryRef.current = handleRetry;
-  }, [sync, handleFullRefresh, handleRetry]);
+    resumeEnrichmentsRef.current = resumeEnrichments;
+  }, [sync, handleFullRefresh, resumeEnrichments]);
 
   // Publish the inner <nav> height as --top-nav-h on :root. The FilterBar
   // wrapper offsets itself with calc(var(--top-nav-h) + var(--sat)), so when
@@ -532,17 +533,9 @@ const AppContent: React.FC = () => {
           syncRef.current().then(() => {
               return refreshRef.current();
           }).then(() => {
-              // Auto-retry enrichment for memories that failed while
-              // unauthenticated. We read from storage after sync+refresh
-              // so we operate on the latest data, not a stale closure.
-              return getStoredMemories();
-          }).then(freshMemories => {
-              const pendingIds = freshMemories
-                .filter(m => !m.isDeleted && (isMemoryInFlight(m) || isMemoryFailed(m)))
-                .map(m => m.id);
-              if (pendingIds.length > 0) {
-                  pendingIds.forEach(id => handleRetryRef.current(id));
-              }
+              // Pick up enrichment where the last session left it. Only notes
+              // whose submission was lost or never sent are submitted again.
+              return resumeEnrichmentsRef.current();
           }).catch(err => {
               console.error('[App] Initial sync failed:', err);
           });

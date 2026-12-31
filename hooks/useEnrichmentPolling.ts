@@ -196,15 +196,16 @@ export const useEnrichmentPolling = ({
 
   /**
    * Recovers enrichment results for pending memories.
-   * Used on initial load and when coming back online.
+   * Used on initial load and when coming back online. Returns the server's
+   * answer per memory id (empty when the lookup failed).
    */
-  const recoverPending = useCallback(async (pendingMemories: Memory[]) => {
-    if (pendingMemories.length === 0) return;
+  const recoverPending = useCallback(async (pendingMemories: Memory[]): Promise<Record<string, { status: string }>> => {
+    if (pendingMemories.length === 0) return {};
 
     try {
       const ids = pendingMemories.map(m => m.id);
       const results = await fetchPendingEnrichments(ids);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current) return results;
 
       for (const memory of pendingMemories) {
         const result = results[memory.id];
@@ -215,7 +216,7 @@ export const useEnrichmentPolling = ({
         }
 
         const outcome = await applyEnrichmentResult(memory, result);
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current) return results;
         if (outcome) {
           setMemories(prev => prev.map(m => m.id === memory.id ? outcome.updated : m));
           if (outcome.action === 'completed') {
@@ -223,8 +224,10 @@ export const useEnrichmentPolling = ({
           }
         }
       }
+      return results;
     } catch (err) {
       console.error('[Recovery] Enrichment recovery failed:', err);
+      return {};
     }
   }, [setMemories, startPolling]);
 

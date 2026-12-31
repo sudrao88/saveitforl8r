@@ -3,6 +3,7 @@ import { Memory, Moment, CalendarEvent, TodoItem, isMemoryFailed } from '../type
 import { encryptData, decryptData, decryptBatch, EncryptedPayload } from './encryptionService';
 import { db } from './db';
 import { storage } from './platform';
+import { isAttachmentDataMissing, restoreAttachmentData } from '../utils/attachmentUtils';
 
 const DB_NAME = 'SaveItForL8rDB';
 const STORE_NAME = 'memories';
@@ -368,8 +369,28 @@ export const getEncryptedSample = async (): Promise<EncryptedPayload | null> => 
   }
 };
 
-export const saveMemory = async (memory: Memory): Promise<void> => {
-  const { id, timestamp, _decryptFailed, ...sensitiveData } = memory;
+/**
+ * A note shown while a sync is still downloading has its attachment bytes
+ * blanked (`_attachmentsDeferred`). If such a copy reaches a save, put the
+ * stored bytes back so the blanks never replace the real data.
+ */
+const withStoredAttachmentData = async (memory: Memory): Promise<Memory> => {
+  const blankAttachments = memory.attachments?.some(isAttachmentDataMissing) ?? false;
+  const blankImage = memory._attachmentsDeferred === true && memory.image === '';
+  if (memory.isDeleted || (!blankAttachments && !blankImage)) return memory;
+  const stored = await getMemory(memory.id);
+  if (!stored || stored._decryptFailed) return memory;
+  return {
+    ...memory,
+    attachments: restoreAttachmentData(memory.attachments, stored.attachments),
+    ...(blankImage && stored.image ? { image: stored.image } : {}),
+  };
+};
+
+export const saveMemory = async (input: Memory): Promise<void> => {
+  const memory = await withStoredAttachmentData(input);
+  // _attachmentsDeferred is a display flag and is never stored.
+  const { id, timestamp, _decryptFailed, _attachmentsDeferred: _deferred, ...sensitiveData } = memory;
   // A decrypt-failure placeholder must never replace the stored ciphertext:
   // the real note is still in there and readable with the right key. Deleting
   // is the one write the user can still make to such a note.

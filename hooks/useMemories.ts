@@ -7,6 +7,8 @@ import { useSync } from './useSync';
 import { useAuth } from './useAuth';
 import { useEnrichmentPolling } from './useEnrichmentPolling';
 import { trackNoteSaved } from '../services/analytics';
+import { restoreAttachmentData, isAttachmentDataMissing } from '../utils/attachmentUtils';
+import { selectEnrichmentResubmits } from '../utils/enrichmentResume';
 
 export const useMemories = () => {
   const [memories, setMemories] = useState<Memory[]>([]);
@@ -60,6 +62,8 @@ export const useMemories = () => {
 
   // Abort controllers for in-progress chunked uploads, keyed by memoryId
   const uploadAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  // Notes whose enrichment this session is submitting right now.
+  const activeSubmissionsRef = useRef<Set<string>>(new Set());
 
   // Cancel all in-progress uploads on unmount
   useEffect(() => {
@@ -211,7 +215,7 @@ export const useMemories = () => {
    * Upload large attachments in chunks, then submit enrichment.
    * Small attachments are sent inline with the enrichment request as before.
    */
-  const uploadAndEnrich = useCallback(async (
+  const runUploadAndEnrich = useCallback(async (
     memoryId: string,
     text: string,
     attachments: Attachment[],
@@ -307,43 +311,85 @@ export const useMemories = () => {
     }
   }, [startPolling, updateUploadProgress]);
 
+  /** runUploadAndEnrich, recorded as in progress so nothing submits the same note twice. */
+  const uploadAndEnrich = useCallback(async (
+    memoryId: string,
+    text: string,
+    attachments: Attachment[],
+    location: { latitude: number; longitude: number; accuracy?: number } | undefined,
+    tags: string[],
+    newMemory: Memory,
+  ) => {
+    activeSubmissionsRef.current.add(memoryId);
+    try {
+      await runUploadAndEnrich(memoryId, text, attachments, location, tags, newMemory);
+    } finally {
+      activeSubmissionsRef.current.delete(memoryId);
+    }
+  }, [runUploadAndEnrich]);
+
   const handleRetry = useCallback(async (id: string) => {
-    const memory = memoriesRef.current.find(m => m.id === id);
-    if (!memory) return;
-    // Nothing to enrich: the content is a placeholder for unreadable data.
-    if (memory._decryptFailed) return;
+    if (activeSubmissionsRef.current.has(id)) return;
+    activeSubmissionsRef.current.add(id);
+    try {
+      // Read the stored note, not the on-screen copy: during a sync the
+      // on-screen copy has its attachment data blanked.
+      const memory = await getMemory(id);
+      if (!memory || memory.isDeleted) return;
+      // Nothing to enrich: the content is a placeholder for unreadable data.
+      if (memory._decryptFailed) return;
 
-    const attachments: Attachment[] = memory.attachments ? [...memory.attachments] : [];
-    if (attachments.length === 0 && memory.image) {
-        attachments.push({
-            id: 'legacy-img',
-            type: 'image',
-            mimeType: 'image/jpeg',
-            data: memory.image,
-            name: 'Captured Image'
-        });
+      const attachments: Attachment[] = memory.attachments ? [...memory.attachments] : [];
+      if (attachments.length === 0 && memory.image) {
+          attachments.push({
+              id: 'legacy-img',
+              type: 'image',
+              mimeType: 'image/jpeg',
+              data: memory.image,
+              name: 'Captured Image'
+          });
+      }
+
+      // Only attachments that have data can be sent. The note itself keeps
+      // every attachment it has; a retry never removes one.
+      const sendable = attachments.filter(a => !isAttachmentDataMissing(a));
+      if (sendable.length < attachments.length) {
+        console.warn(`[Retry] Sending without ${attachments.length - sendable.length} attachment(s) that have no data for memory ${id}`);
+      }
+
+      const pendingMemory: Memory = {
+          ...memory,
+          enrichmentRequestId: crypto.randomUUID(),
+          enrichmentStatus: 'submitting',
+          isPending: true,
+          processingError: false,
+      };
+      await saveMemory(pendingMemory);
+      setMemories(prev => prev.map(m => m.id === id ? pendingMemory : m));
+
+      // Use the same upload-then-enrich flow as createMemory
+      await runUploadAndEnrich(id, memory.content, sendable, memory.location, memory.tags, pendingMemory);
+    } finally {
+      activeSubmissionsRef.current.delete(id);
     }
+  }, [runUploadAndEnrich]);
 
-    // Guard: skip attachments whose data was not loaded (e.g. deferred from sync)
-    const validAttachments = attachments.filter(a => a.data || a.fileUri);
-    if (validAttachments.length < attachments.length) {
-      console.warn(`[Retry] Skipping ${attachments.length - validAttachments.length} attachment(s) with missing data for memory ${id}`);
-    }
-
-    const pendingMemory: Memory = {
-        ...memory,
-        enrichmentRequestId: crypto.randomUUID(),
-        enrichmentStatus: 'submitting',
-        isPending: true,
-        processingError: false,
-        attachments: validAttachments.filter(a => a.id !== 'legacy-img'),
-    };
-    await saveMemory(pendingMemory);
-    setMemories(prev => prev.map(m => m.id === id ? pendingMemory : m));
-
-    // Use the same upload-then-enrich flow as createMemory
-    await uploadAndEnrich(id, memory.content, validAttachments, memory.location, memory.tags, pendingMemory);
-  }, [uploadAndEnrich]);
+  /**
+   * Called once the launch sync has finished. Asks the server about notes
+   * that are still waiting on enrichment and re-submits only the ones whose
+   * submission was lost or never sent. Notes the server is working on, has a
+   * result for, or has given up on are not submitted again.
+   */
+  const resumeEnrichments = useCallback(async () => {
+    const stored = (await getMemories()).filter(m => !m.isDeleted && !m._decryptFailed);
+    const inFlight = stored.filter(m => isMemoryInFlight(m) && !activeSubmissionsRef.current.has(m.id));
+    const results = await recoverPending(inFlight);
+    // recoverPending may have just completed or failed some of these.
+    const current = (await getMemories()).filter(m => !m.isDeleted && !m._decryptFailed);
+    const ids = selectEnrichmentResubmits(current, results, activeSubmissionsRef.current);
+    await Promise.all(ids.map(id => handleRetry(id).catch(err => console.error(`[Resume] Retry failed for ${id}:`, err))));
+    return ids;
+  }, [recoverPending, handleRetry]);
 
   const createMemory = useCallback(async (
     text: string,
@@ -442,6 +488,10 @@ export const useMemories = () => {
           return;
       }
 
+      // The editor may have been opened from a card whose attachment data was
+      // still blank (mid-sync); take the bytes from the stored note.
+      attachments = restoreAttachmentData(attachments, existing.attachments) ?? attachments;
+
       // Update content immediately with "Enriching..." state
       const updatedMemory: Memory = {
         ...existing,
@@ -471,6 +521,7 @@ export const useMemories = () => {
       // Submit enrichment and start polling
       startPolling();
 
+      activeSubmissionsRef.current.add(id);
       submitEnrichment(text, attachments, updatedMemory.location, tags, id, updatedMemory.enrichmentRequestId)
         .then(async () => {
             // Server acknowledged — transition submitting → processing.
@@ -497,7 +548,8 @@ export const useMemories = () => {
         // success handler does not flow into the error handler. The trailing
         // .catch is for unexpected failures inside either handler (e.g. IDB
         // write rejection); without it those surface as unhandled rejections.
-        .catch(err => console.error('Update post-submit handler failed:', err));
+        .catch(err => console.error('Update post-submit handler failed:', err))
+        .finally(() => activeSubmissionsRef.current.delete(id));
 
       return Promise.resolve();
   }, [trySyncFile, startPolling]);
@@ -563,6 +615,7 @@ export const useMemories = () => {
     upsertMemory,
     handleDelete,
     handleRetry,
+    resumeEnrichments,
     createMemory,
     updateMemory,
     updateMemoryContent,

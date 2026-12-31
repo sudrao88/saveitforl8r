@@ -93,6 +93,7 @@ describe('useMemories', () => {
 
   it('should handle retry memory — set isPending after server accepts', async () => {
     const mockMemories = [{ id: '1', content: 'test', timestamp: 123, tags: [], processingError: true }];
+    (storageService.getMemory as any).mockImplementation(async (id: string) => mockMemories.find(m => m.id === id) ?? null);
 
     (storageService.getMemories as any).mockResolvedValue(mockMemories);
     (geminiService.submitEnrichment as any).mockResolvedValue(undefined);
@@ -120,6 +121,7 @@ describe('useMemories', () => {
 
   it('should not set isPending when retry submission fails', async () => {
     const mockMemories = [{ id: '1', content: 'test', timestamp: 123, tags: [], processingError: true }];
+    (storageService.getMemory as any).mockImplementation(async (id: string) => mockMemories.find(m => m.id === id) ?? null);
 
     (storageService.getMemories as any).mockResolvedValue(mockMemories);
     (geminiService.submitEnrichment as any).mockRejectedValue(new Error('Auth failed'));
@@ -141,8 +143,81 @@ describe('useMemories', () => {
     expect(updatedMemory?.processingError).toBe(true);
   });
 
+  it('retries from the stored note and keeps attachments whose on-screen data is blank', async () => {
+    const storedNote = {
+      id: '1', content: 'test', timestamp: 123, tags: [], enrichmentStatus: 'failed_submit',
+      attachments: [{ id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: 'data:image/png;base64,AAAA' }],
+    };
+    // What the card shows mid-sync: same note, attachment bytes blanked.
+    const onScreen = { ...storedNote, _attachmentsDeferred: true, attachments: [{ ...storedNote.attachments[0], data: '' }] };
+
+    (storageService.getMemories as any).mockResolvedValue([onScreen]);
+    (storageService.getMemory as any).mockResolvedValue(storedNote);
+    (geminiService.submitEnrichment as any).mockResolvedValue(undefined);
+    (storageService.saveMemory as any).mockResolvedValue(undefined);
+
+    const { result } = renderHook(() => useMemories());
+    await waitFor(() => expect(result.current.memories).toHaveLength(1));
+
+    await act(async () => {
+        await result.current.handleRetry('1');
+    });
+
+    const firstSave = (storageService.saveMemory as any).mock.calls[0][0];
+    expect(firstSave.attachments).toEqual(storedNote.attachments);
+    const sentAttachments = (geminiService.submitEnrichment as any).mock.calls[0][1];
+    expect(sentAttachments).toEqual(storedNote.attachments);
+  });
+
+  describe('resumeEnrichments', () => {
+    const OLD = Date.now() - 10 * 60 * 1000;
+    const note = (id: string, enrichmentStatus: string, timestamp = OLD) => ({ id, content: id, timestamp, tags: [], enrichmentStatus });
+
+    const setup = async (notes: any[], serverResults: Record<string, { status: string }>) => {
+      (storageService.getMemories as any).mockResolvedValue(notes);
+      (storageService.getMemory as any).mockImplementation(async (id: string) => notes.find(n => n.id === id) ?? null);
+      (storageService.saveMemory as any).mockResolvedValue(undefined);
+      (geminiService.fetchPendingEnrichments as any).mockResolvedValue(serverResults);
+      (geminiService.submitEnrichment as any).mockResolvedValue(undefined);
+      const { result } = renderHook(() => useMemories());
+      await waitFor(() => expect(result.current.memories).toHaveLength(notes.length));
+      let resubmitted: string[] = [];
+      await act(async () => { resubmitted = await result.current.resumeEnrichments(); });
+      return resubmitted;
+    };
+
+    it('does not re-submit notes the server is working on or has given up on', async () => {
+      const resubmitted = await setup(
+        [note('working', 'processing'), note('gave-up', 'failed_server'), note('done', 'completed')],
+        { working: { status: 'processing' } },
+      );
+
+      expect(resubmitted).toEqual([]);
+      expect(geminiService.submitEnrichment).not.toHaveBeenCalled();
+    });
+
+    it('re-submits a note the server has never heard of and one that failed to send', async () => {
+      const resubmitted = await setup(
+        [note('lost', 'submitting'), note('unsent', 'failed_submit'), note('working', 'processing')],
+        { lost: { status: 'not_found' }, working: { status: 'processing' } },
+      );
+
+      expect(resubmitted.sort()).toEqual(['lost', 'unsent']);
+      const submittedIds = (geminiService.submitEnrichment as any).mock.calls.map((c: any[]) => c[4]).sort();
+      expect(submittedIds).toEqual(['lost', 'unsent']);
+    });
+
+    it('leaves in-flight notes alone when the server could not be asked', async () => {
+      const resubmitted = await setup([note('unknown', 'processing')], {});
+
+      expect(resubmitted).toEqual([]);
+      expect(geminiService.submitEnrichment).not.toHaveBeenCalled();
+    });
+  });
+
   it('should retry failed memories when back online', async () => {
     const mockMemories = [{ id: '1', content: 'test', timestamp: 123, tags: [], enrichmentStatus: 'failed_submit', processingError: true }];
+    (storageService.getMemory as any).mockImplementation(async (id: string) => mockMemories.find(m => m.id === id) ?? null);
 
     (storageService.getMemories as any).mockResolvedValue(mockMemories);
     (geminiService.submitEnrichment as any).mockResolvedValue(undefined);
