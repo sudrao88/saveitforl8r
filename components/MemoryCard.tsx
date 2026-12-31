@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
-import { Trash2, Loader2, Clock, ExternalLink, Star, ShoppingBag, Tv, BookOpen, RefreshCcw, WifiOff, CloudOff, FileText, Paperclip, MoreVertical, AlertTriangle, AlertCircle, LogIn, Maximize2, Eye, Pin, Pencil, Lightbulb, CircleCheck, UtensilsCrossed, ListOrdered, ThumbsUp, ThumbsDown, DollarSign, MapPin, CalendarDays, ClipboardList, MessageSquare, Users, Mic, Code, Heart, Scale, GraduationCap, Briefcase, Music, Film, BookOpenCheck, Bookmark, Phone, Mail, ScrollText, Tag, Clock3, Flame, Quote, Hourglass, Sparkles, Calculator, CheckSquare, Square, Map as MapIcon } from 'lucide-react';
+import ReactDOM from 'react-dom';
+import { Trash2, Loader2, Clock, ExternalLink, Star, ShoppingBag, Tv, BookOpen, RefreshCcw, WifiOff, CloudOff, FileText, Paperclip, MoreVertical, AlertTriangle, AlertCircle, LogIn, Maximize2, Eye, Pin, Pencil, Lightbulb, CircleCheck, UtensilsCrossed, ListOrdered, ThumbsUp, ThumbsDown, DollarSign, MapPin, CalendarDays, ClipboardList, MessageSquare, Users, Mic, Code, Heart, Scale, GraduationCap, Briefcase, Music, Film, BookOpenCheck, Bookmark, Phone, Mail, ScrollText, Tag, Clock3, Flame, Quote, Hourglass, Sparkles, Calculator, CheckSquare, Square, Map as MapIcon, Hash } from 'lucide-react';
 import { Memory, Attachment, UploadProgress, CalendarEvent, TodoItem, Moment, isMemoryInFlight, isMemoryFailed } from '../types.ts';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { FALLBACK_MOMENT_EMOJI } from './MomentBubble';
@@ -291,10 +292,15 @@ const linkifyHtml = (html: string): string => {
     }).join('');
 };
 
+// Room the three-item overflow menu needs above its button, plus the sticky header.
+const MENU_CLEARANCE_PX = 220;
+
 const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUpdate, onExpand, onViewAttachment, onTogglePin, onEdit, isDialog, isAuthenticated = true, onSignIn, syncStatus, onSyncRetry, uploadProgress, index, calendarEvents, todoItems, onOpenCalendarEvent, onOpenTodoItem, moments, onOpenMoment }) => {
   const [isConfirming, setIsConfirming] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  const [menuPosition, setMenuPosition] = useState<React.CSSProperties>({});
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [showSummary, setShowSummary] = useState(false);
   const [expandedSection, setExpandedSection] = useState<string | null>(null);
   const [isShaking, setIsShaking] = useState(false);
@@ -323,6 +329,29 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
       if (shakeTimeoutRef.current) clearTimeout(shakeTimeoutRef.current);
     };
   }, []);
+
+  const placeMenu = useCallback(() => {
+    const rect = menuButtonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const right = window.innerWidth - rect.right;
+    // Open upwards, unless the button is too close to the top of the screen.
+    setMenuPosition(rect.top > MENU_CLEARANCE_PX
+      ? { position: 'fixed', right, bottom: window.innerHeight - rect.top }
+      : { position: 'fixed', right, top: rect.bottom, bottom: 'auto' });
+  }, []);
+
+  // The menu is fixed to its button's position: scrolling dismisses it, and a
+  // resize (e.g. the on-screen keyboard closing) moves it.
+  useEffect(() => {
+    if (!isMenuOpen) return;
+    const close = () => setIsMenuOpen(false);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', placeMenu);
+    return () => {
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', placeMenu);
+    };
+  }, [isMenuOpen, placeMenu]);
 
   // Shared online/offline state — single global listener instead of per-card
   const isOnline = useOnlineStatus();
@@ -411,6 +440,12 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
   
   const cancelDelete = (e: React.MouseEvent) => { e.stopPropagation(); setIsConfirming(false); };
   const confirmDelete = (e: React.MouseEvent) => { e.stopPropagation(); onDelete?.(memory.id); };
+
+  const toggleMenu = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!isMenuOpen) placeMenu();
+    setIsMenuOpen(!isMenuOpen);
+  };
 
   const handlePin = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -726,8 +761,7 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
             {/* Enrichment Icon Row + Expandable Sections */}
             {(() => {
                 const typeSections = enrichment ? getContentTypeSections(enrichment.contentType, enrichment as EnrichmentFields) : [];
-                const hasAnyCTA = aiText || typeSections.length > 0 || targetUri || linkedEvents.length > 0 || linkedTodos.length > 0 || noteMoments.length > 0;
-                if (!hasAnyCTA) return null;
+                const tags = memory.tags || [];
 
                 // Date-like and Action Items enrichment sections use the same
                 // calendar/check glyphs as the linked-item toggles. To avoid two
@@ -740,122 +774,166 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
 
                 return (
                     <div className="space-y-2 mt-auto">
-                        <div className="flex items-center gap-1 flex-wrap">
-                            {aiText && (
+                        <div className="flex items-start gap-1">
+                            <div className="flex items-center gap-1 flex-wrap flex-1 min-w-0">
+                                {aiText && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setShowSummary(!showSummary); }}
+                                        title="Summary"
+                                        className={`p-2 rounded-(--radius-lg) transition-colors ${showSummary ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    >
+                                        <FileText size={16} />
+                                    </button>
+                                )}
+                                {typeSections.map((section) => (
+                                    <button
+                                        key={section.key}
+                                        onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === section.key ? null : section.key); }}
+                                        title={section.label}
+                                        className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === section.key ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    >
+                                        {/* Icons in sections are size 12; scale up for button display */}
+                                        <span className="[&>svg]:w-4 [&>svg]:h-4">{section.icon}</span>
+                                    </button>
+                                ))}
+                                {linkedEvents.length > 0 && !dateSectionKey && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === 'linked-events' ? null : 'linked-events'); }}
+                                        title="In Calendar"
+                                        aria-label="Show linked calendar events"
+                                        className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'linked-events' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    >
+                                        <CalendarDays size={16} className="text-(--color-accent)" />
+                                    </button>
+                                )}
+                                {linkedTodos.length > 0 && !hasActionSection && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === 'linked-todos' ? null : 'linked-todos'); }}
+                                        title="In To-Do List"
+                                        aria-label="Show linked to-do items"
+                                        className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'linked-todos' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    >
+                                        <CircleCheck size={16} className="text-(--color-success)" />
+                                    </button>
+                                )}
+                                {noteMoments.length > 0 && (
+                                    <button
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            // One moment: go straight to it. Several: list them.
+                                            if (noteMoments.length === 1) onOpenMoment?.(noteMoments[0]);
+                                            else setExpandedSection(expandedSection === 'moments' ? null : 'moments');
+                                        }}
+                                        title={noteMoments.length === 1 ? `In moment: ${noteMoments[0].title}` : `In ${noteMoments.length} moments`}
+                                        aria-label={noteMoments.length === 1 ? `Open moment ${noteMoments[0].title}` : 'Show moments containing this note'}
+                                        className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'moments' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    >
+                                        <Sparkles size={16} className="text-(--color-accent)" />
+                                    </button>
+                                )}
+                                {enrichment?.contentType === 'recipe' && Array.isArray(enrichment.ingredients) && enrichment.ingredients.length > 0 && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setShowCalculator(true); }}
+                                        title="Recipe calculator"
+                                        aria-label="Open recipe calculator"
+                                        className="p-2 rounded-(--radius-lg) transition-colors text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle)"
+                                    >
+                                        <Calculator size={16} />
+                                    </button>
+                                )}
+                                {showPlacesMapButton && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setShowPlacesMap(true); }}
+                                        title={`Show ${mapPlaces.length} places on a map`}
+                                        aria-label={`Show ${mapPlaces.length} places on a map`}
+                                        className={`${btn.icon} transition-colors`}
+                                    >
+                                        <MapIcon size={16} />
+                                    </button>
+                                )}
+                                {showPlaceList && !showPlacesMapButton && groundedPlaces.map((place) => (
+                                    <a
+                                        key={place.name}
+                                        href={place.mapsUri}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        title={`Open ${place.name} in Google Maps`}
+                                        aria-label={`Open ${place.name} in Google Maps`}
+                                        className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
+                                    >
+                                        <MapPin size={16} />
+                                    </a>
+                                ))}
+                                {targetUri && groundedPlaceName && !showPlacesMapButton && (
+                                    <a
+                                        href={targetUri}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        title={`Open ${groundedPlaceName} in Google Maps`}
+                                        aria-label={`Open ${groundedPlaceName} in Google Maps`}
+                                        className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
+                                    >
+                                        <MapPin size={16} />
+                                    </a>
+                                )}
+                                {targetUri && !groundedPlaceName && !hideMainLink && (
+                                    <a
+                                        href={targetUri}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        title="Open Link"
+                                        className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
+                                    >
+                                        <ExternalLink size={16} />
+                                    </a>
+                                )}
+                                {tags.length > 0 && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === 'tags' ? null : 'tags'); }}
+                                        title="Tags"
+                                        aria-label="Show tags"
+                                        aria-expanded={expandedSection === 'tags'}
+                                        className={`${btn.icon} transition-colors ${expandedSection === 'tags' ? 'bg-(--color-surface-raised)/60' : ''}`}
+                                    >
+                                        <Hash size={16} />
+                                    </button>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                                {onRetry && isFailed && (
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); onRetry(memory.id); }}
+                                        title="Retry"
+                                        aria-label="Retry"
+                                        className="p-2 text-(--color-warning) transition-colors rounded-(--radius-lg) hover:bg-(--color-warning)/20"
+                                    >
+                                        <RefreshCcw size={16} />
+                                    </button>
+                                )}
                                 <button
-                                    onClick={(e) => { e.stopPropagation(); setShowSummary(!showSummary); }}
-                                    title="Summary"
-                                    className={`p-2 rounded-(--radius-lg) transition-colors ${showSummary ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
+                                    ref={menuButtonRef}
+                                onClick={toggleMenu}
+                                    title="More options"
+                                    aria-label="More options"
+                                    aria-expanded={isMenuOpen}
+                                    className={`${btn.icon} transition-colors ${isMenuOpen ? 'bg-(--color-surface-raised)/60' : ''}`}
                                 >
-                                    <FileText size={16} />
+                                    <MoreVertical size={16} />
                                 </button>
-                            )}
-                            {typeSections.map((section) => (
-                                <button
-                                    key={section.key}
-                                    onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === section.key ? null : section.key); }}
-                                    title={section.label}
-                                    className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === section.key ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
-                                >
-                                    {/* Icons in sections are size 12; scale up for button display */}
-                                    <span className="[&>svg]:w-4 [&>svg]:h-4">{section.icon}</span>
-                                </button>
-                            ))}
-                            {linkedEvents.length > 0 && !dateSectionKey && (
-                                <button
-                                    onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === 'linked-events' ? null : 'linked-events'); }}
-                                    title="In Calendar"
-                                    aria-label="Show linked calendar events"
-                                    className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'linked-events' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
-                                >
-                                    <CalendarDays size={16} className="text-(--color-accent)" />
-                                </button>
-                            )}
-                            {linkedTodos.length > 0 && !hasActionSection && (
-                                <button
-                                    onClick={(e) => { e.stopPropagation(); setExpandedSection(expandedSection === 'linked-todos' ? null : 'linked-todos'); }}
-                                    title="In To-Do List"
-                                    aria-label="Show linked to-do items"
-                                    className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'linked-todos' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
-                                >
-                                    <CircleCheck size={16} className="text-(--color-success)" />
-                                </button>
-                            )}
-                            {noteMoments.length > 0 && (
-                                <button
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        // One moment: go straight to it. Several: list them.
-                                        if (noteMoments.length === 1) onOpenMoment?.(noteMoments[0]);
-                                        else setExpandedSection(expandedSection === 'moments' ? null : 'moments');
-                                    }}
-                                    title={noteMoments.length === 1 ? `In moment: ${noteMoments[0].title}` : `In ${noteMoments.length} moments`}
-                                    aria-label={noteMoments.length === 1 ? `Open moment ${noteMoments[0].title}` : 'Show moments containing this note'}
-                                    className={`p-2 rounded-(--radius-lg) transition-colors ${expandedSection === 'moments' ? 'bg-(--color-surface-raised)/60 text-(--color-text-primary)' : 'text-(--color-text-tertiary) hover:text-(--color-text-secondary) hover:bg-(--color-surface-hover-subtle)'}`}
-                                >
-                                    <Sparkles size={16} className="text-(--color-accent)" />
-                                </button>
-                            )}
-                            {enrichment?.contentType === 'recipe' && Array.isArray(enrichment.ingredients) && enrichment.ingredients.length > 0 && (
-                                <button
-                                    onClick={(e) => { e.stopPropagation(); setShowCalculator(true); }}
-                                    title="Recipe calculator"
-                                    aria-label="Open recipe calculator"
-                                    className="p-2 rounded-(--radius-lg) transition-colors text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle)"
-                                >
-                                    <Calculator size={16} />
-                                </button>
-                            )}
-                            {showPlacesMapButton && (
-                                <button
-                                    onClick={(e) => { e.stopPropagation(); setShowPlacesMap(true); }}
-                                    title={`Show ${mapPlaces.length} places on a map`}
-                                    aria-label={`Show ${mapPlaces.length} places on a map`}
-                                    className={`${btn.icon} transition-colors`}
-                                >
-                                    <MapIcon size={16} />
-                                </button>
-                            )}
-                            {showPlaceList && !showPlacesMapButton && groundedPlaces.map((place) => (
-                                <a
-                                    key={place.name}
-                                    href={place.mapsUri}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    title={`Open ${place.name} in Google Maps`}
-                                    aria-label={`Open ${place.name} in Google Maps`}
-                                    className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
-                                >
-                                    <MapPin size={16} />
-                                </a>
-                            ))}
-                            {targetUri && groundedPlaceName && !showPlacesMapButton && (
-                                <a
-                                    href={targetUri}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    title={`Open ${groundedPlaceName} in Google Maps`}
-                                    aria-label={`Open ${groundedPlaceName} in Google Maps`}
-                                    className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
-                                >
-                                    <MapPin size={16} />
-                                </a>
-                            )}
-                            {targetUri && !groundedPlaceName && !hideMainLink && (
-                                <a
-                                    href={targetUri}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => e.stopPropagation()}
-                                    title="Open Link"
-                                    className="p-2 rounded-(--radius-lg) text-(--color-text-tertiary) hover:text-(--color-accent) hover:bg-(--color-surface-hover-subtle) transition-colors"
-                                >
-                                    <ExternalLink size={16} />
-                                </a>
-                            )}
+                            </div>
                         </div>
+
+                        {/* Expandable: tags */}
+                        {expandedSection === 'tags' && tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1 animate-in fade-in slide-in-from-top-1 duration-(--duration-fast)">
+                                {tags.map((tag) => (
+                                    <span key={tag} className="text-xs text-(--color-text-tertiary) bg-(--color-surface-overlay)/50 px-2 py-1 rounded-(--radius-md)">#{tag}</span>
+                                ))}
+                            </div>
+                        )}
 
                         {/* Expandable Summary */}
                         {showSummary && aiText && (
@@ -1003,55 +1081,6 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
                 </div>
             )}
 
-            {/* Footer */}
-            <div className="flex flex-wrap items-center gap-y-2 gap-x-4 pt-2 border-t border-(--color-border-subtle) mt-2">
-                <div className="flex flex-wrap gap-1.5 flex-1">
-                    {(memory.tags || []).map((tag) => (
-                        <span key={tag} className="text-xs text-(--color-text-tertiary) hover:text-(--color-text-secondary) bg-(--color-surface-overlay)/50 px-2 py-1 rounded-(--radius-md)">#{tag}</span>
-                    ))}
-                </div>
-                <div className="flex items-center gap-2 ml-auto relative">
-                    {onRetry && isFailed && (
-                        <button onClick={() => onRetry(memory.id)} className="p-2 text-(--color-warning) hover:text-(--color-warning) transition-colors rounded-(--radius-lg) hover:bg-(--color-warning)/20">
-                            <RefreshCcw size={16} />
-                        </button>
-                    )}
-                    <div className="relative">
-                        <button 
-                            onClick={(e) => { e.stopPropagation(); setIsMenuOpen(!isMenuOpen); }} 
-                            className={`p-2 rounded-(--radius-lg) hover:bg-(--color-surface-raised)/50 transition-colors ${isMenuOpen ? 'text-(--color-text-primary) bg-(--color-surface-raised)/50' : 'text-(--color-text-tertiary)'}`}
-                        >
-                            <MoreVertical size={20} />
-                        </button>
-                        {isMenuOpen && (
-                            <>
-                            <div
-                                className={`${menu.backdrop} ${isDialog ? 'z-(--z-sheet)' : 'z-(--z-overlay)'}`}
-                                onClick={(e) => { e.stopPropagation(); setIsMenuOpen(false); }}
-                            />
-                            <div className={`${menu.panel} ${isDialog ? 'z-(--z-toast)' : 'z-(--z-modal)'}`}>
-                                {onTogglePin && (
-                                    <button onClick={handlePin} className={menu.item}>
-                                        <Pin size={16} className={memory.isPinned ? "fill-current" : ""} />
-                                        {memory.isPinned ? 'Unpin' : 'Pin'}
-                                    </button>
-                                )}
-                                {onEdit && (
-                                    <button onClick={handleEdit} className={`${menu.item} ${menu.divider}`}>
-                                        <Pencil size={16} /> Edit
-                                    </button>
-                                )}
-                                {onDelete && (
-                                    <button onClick={startDelete} className={menu.itemDanger}>
-                                        <Trash2 size={16} /> Delete
-                                    </button>
-                                )}
-                            </div>
-                            </>
-                        )}
-                    </div>
-                </div>
-            </div>
             {/* Confirmation Dialog */}
             {isConfirming && (
                 <div className={confirm.backdrop}>
@@ -1067,6 +1096,34 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
                         </button>
                     </div>
                 </div>
+            )}
+            {/* Overflow menu: rendered outside the card, which would clip it */}
+            {isMenuOpen && ReactDOM.createPortal(
+                <>
+                    <div
+                        className={`${menu.backdrop} ${isDialog ? 'z-(--z-sheet)' : 'z-(--z-overlay)'}`}
+                        onClick={(e) => { e.stopPropagation(); setIsMenuOpen(false); }}
+                    />
+                    <div className={`${menu.panel} ${isDialog ? 'z-(--z-toast)' : 'z-(--z-modal)'}`} style={menuPosition}>
+                        {onTogglePin && (
+                            <button onClick={handlePin} className={menu.item}>
+                                <Pin size={16} className={memory.isPinned ? "fill-current" : ""} />
+                                {memory.isPinned ? 'Unpin' : 'Pin'}
+                            </button>
+                        )}
+                        {onEdit && (
+                            <button onClick={handleEdit} className={`${menu.item} ${menu.divider}`}>
+                                <Pencil size={16} /> Edit
+                            </button>
+                        )}
+                        {onDelete && (
+                            <button onClick={startDelete} className={menu.itemDanger}>
+                                <Trash2 size={16} /> Delete
+                            </button>
+                        )}
+                    </div>
+                </>,
+                document.body
             )}
             <RecipeCalculatorDialog
                 isOpen={showCalculator}

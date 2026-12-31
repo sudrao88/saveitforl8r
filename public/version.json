@@ -1,7 +1,7 @@
 {
-  "version": "saveitforl8r-v168",
-  "buildNumber": 168,
-  "buildDate": "2026-12-05T07:00:04.000Z",
+  "version": "saveitforl8r-v169",
+  "buildNumber": 169,
+  "buildDate": "2026-12-31T18:27:42.569Z",
   "minNativeVersion": "1.0.0",
-  "changelog": "Copy any assistant answer with one tap. It keeps its bold text and lists when pasted into WhatsApp, mail or documents."
+  "changelog": "Tidier note cards. Tags are now behind a # button, and the more options menu sits at the end of the same row."
 }
