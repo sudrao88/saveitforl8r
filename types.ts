@@ -41,6 +41,27 @@ export interface LinkPreview {
   description?: string;
 }
 
+/** Readable text of one attachment (OCR / document text), for search. */
+export interface AttachmentText {
+  /** Attachment.id, when the server was given one. */
+  id?: string;
+  /** File name at the time of enrichment. */
+  name: string;
+  /** Whitespace-collapsed plain text, capped server-side. */
+  text: string;
+}
+
+/** One embedded passage of an attachment's text. */
+export interface AttachmentChunk {
+  /** Index into EnrichmentData.attachmentText. */
+  a: number;
+  /** Character range [s, e) of the passage in that attachment's text. */
+  s: number;
+  e: number;
+  /** Unit vector of the passage, from the note embedding model. */
+  v: number[];
+}
+
 export interface EnrichmentData {
   [key: string]: unknown;
   summary: string;
@@ -67,6 +88,11 @@ export interface EnrichmentData {
   // Memories). Unit-normalized vector; synced with the memory, matched locally.
   embedding?: number[];
   embeddingModel?: string;
+
+  // Attachment search data (server-generated at enrichment; see
+  // server/lib/attachmentText.js). Searched on the device, never sent back.
+  attachmentText?: AttachmentText[];
+  attachmentChunks?: AttachmentChunk[];
 
   // Smart enrichment fields (populated based on content classification)
   keyPoints?: string[];
@@ -288,12 +314,6 @@ export interface UploadProgress {
   totalBytes: number;
 }
 
-export interface ChatMessage {
-  role: 'user' | 'model';
-  text: string;
-  sources?: string[]; // IDs of memories used
-}
-
 export enum ViewMode {
   FEED = 'FEED',
   RECALL = 'RECALL',
@@ -309,6 +329,32 @@ export enum ViewMode {
  * stored or synced themselves. A moment is fixed once created — to change its
  * terms, delete it and create a new one.
  */
+/** One named section of a moment, proposed by the server model. */
+export interface MomentAiSection {
+  id: string;                     // Stable within the moment
+  label: string;
+  description: string;            // One sentence; sent back when sections are extended
+}
+
+/**
+ * A moment's sections as last worked out by the server model, synced with the
+ * moment so every device shows the same ones and none asks again needlessly.
+ */
+export interface MomentAiSections {
+  /** Empty when the model was asked and found no worthwhile split. */
+  sections: MomentAiSection[];
+  /**
+   * Where the model put each note it saw: note id to section id, or '' for a
+   * note that fit none. Notes saved later are placed on the device.
+   */
+  assigned: Record<string, string>;
+  generatedAt: number;
+  /** Notes in the moment when this was generated. */
+  noteCount: number;
+  /** Notes left outside every section right after this was generated. */
+  otherCount: number;
+}
+
 export interface Moment {
   id: string;                     // crypto.randomUUID(), stable across devices
   title: string;                  // Display title (the terms joined)
@@ -337,6 +383,8 @@ export interface Moment {
   embeddingModel?: string;        // Model that produced termVectors / intentVector
   emoji?: string;                 // Picked from the server's emoji dictionary
   excludedNoteIds?: string[];     // Matched notes the user chose to hide
+  /** Sections from the server model (utils/momentAiSections.ts). Absent until first asked for. */
+  aiSections?: MomentAiSections;
   createdAt: number;
   updatedAt: number;
   isDeleted?: boolean;            // Soft-delete for multi-device sync (tombstone)

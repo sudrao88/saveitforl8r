@@ -232,12 +232,12 @@ describe('resolvePlacesWithMaps', () => {
 
   it('calls Gemini with only the Maps tool and returns grounded places', async () => {
     const ai = fakeAi([{ maps: { title: '18 Grams Specialty Coffee', placeId: 'places/ChIJ18grams001', uri: 'https://maps.google.com/?cid=1' } }]);
-    const out = await resolvePlacesWithMaps(ai, 'gemini-4-hydrogen',
+    const out = await resolvePlacesWithMaps(ai, 'gemini-helium',
       [{ name: '18 Grams Specialty Coffee', address: '15 Cannon Street, Causeway Bay, Hong Kong' }],
       { latitude: 12.92, longitude: 77.57 });
     expect(out).toEqual([{ title: '18 Grams Specialty Coffee', placeId: 'ChIJ18grams001' }]);
     const req = ai.models.generateContent.mock.calls[0][0];
-    expect(req.model).toBe('gemini-4-hydrogen');
+    expect(req.model).toBe('gemini-helium');
     expect(req.config.tools).toEqual([{ googleMaps: {} }]);
     expect(req.config.toolConfig).toEqual({ retrievalConfig: { latLng: { latitude: 12.92, longitude: 77.57 } } });
     expect(req.contents[0].parts[0].text).toContain('18 Grams Specialty Coffee — 15 Cannon Street, Causeway Bay, Hong Kong');

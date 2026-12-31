@@ -1,7 +1,7 @@
 {
-  "version": "saveitforl8r-v153",
-  "buildNumber": 153,
-  "buildDate": "2026-11-25T04:14:36.000Z",
+  "version": "saveitforl8r-v168",
+  "buildNumber": 168,
+  "buildDate": "2026-12-05T07:00:04.000Z",
   "minNativeVersion": "1.0.0",
-  "changelog": "See a moment's places, or a note's several places, on a map inside the app."
+  "changelog": "Copy any assistant answer with one tap. It keeps its bold text and lists when pasted into WhatsApp, mail or documents."
 }
