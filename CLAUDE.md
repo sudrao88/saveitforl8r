@@ -84,7 +84,7 @@ The client-side React application uses Vite to inject environment variables at b
 Three thresholds bound per-note attachment payloads. Keep them in sync when changing any one.
 
 - **Count**: `MAX_ATTACHMENTS = 20` per note. Client: `utils/attachmentUtils.ts`. Server: `server/middleware/validation.js` (rejects with `400` beyond the limit).
-- **Per-file size cap**: ~52 MB base64 (`validation.js` — `att.data.length > 70_000_000`). Individual chunked upload capped at 55 MB (`validateUploadInit`).
+- **Per-file size cap**: inline attachments ~24 MB decoded (`validation.js` — `MAX_INLINE_ATTACHMENT_CHARS = 32_000_000` base64 chars, matching the 32 MB JSON body limit in `server/index.js`). Individual chunked upload capped at 55 MB (`validateUploadInit`).
 - **Chunked-upload threshold**: 1.2 MB base64 (~900 KB decoded). Attachments above this are pre-uploaded via the Gemini File API and sent as `fileUri` instead of inline bytes. Client: `CHUNKED_UPLOAD_THRESHOLD` in `hooks/useMemories.ts`. Server backstop: `FILE_API_THRESHOLD` in `server/routes/enrich.js`. Worst-case 20 inline attachments ≈ 24 MB, safely under Cloud Run's 32 MB request-body limit.
 - **Assistant attachment cap**: the assistant reads attachments up to 20 MB decoded (`MAX_ASSISTANT_ATTACHMENT_BYTES` in `server/lib/driveNotes.js` and `services/assistantAttachments.ts`), and fetches a note from Drive only when its file is 30 MB or less (`MAX_DRIVE_NOTE_BYTES`), so a read stays inside the 60s hosting limit and the server's memory. Larger files are answered from the note's text and summary.
 

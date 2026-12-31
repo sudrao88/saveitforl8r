@@ -285,6 +285,9 @@ export interface Memory {
   isPinned?: boolean;
   isDeletionDismissed?: boolean; // User dismissed this note from deletion suggestions
   _attachmentsDeferred?: boolean; // Transient UI flag: attachment data not yet loaded
+  /** Transient: the stored record could not be decrypted, so `content` is a
+   *  placeholder. Never persisted or uploaded — that would replace the real note. */
+  _decryptFailed?: boolean;
 }
 
 export const isMemoryInFlight = (m: Pick<Memory, 'enrichmentStatus' | 'isPending'>): boolean =>

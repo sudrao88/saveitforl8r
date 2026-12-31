@@ -160,6 +160,31 @@ describe('storageService', () => {
     });
   });
 
+  describe('undecryptable records', () => {
+    it('flags a record that fails to decrypt instead of presenting it as a normal note', async () => {
+      const { decryptBatch } = await import('./encryptionService');
+      (decryptBatch as any).mockResolvedValueOnce([{ id: 'a', error: 'bad key' }]);
+      mockRequest.result = [{ id: 'a', timestamp: 1, encryptedData: { cipherText: 'c', iv: 'i' } }];
+      mockStore.getAll.mockImplementation(() => {
+        setTimeout(() => { if (mockRequest.onsuccess) mockRequest.onsuccess(); }, 0);
+        return mockRequest;
+      });
+
+      const memories = await getMemories();
+      expect(memories[0]._decryptFailed).toBe(true);
+    });
+
+    it('refuses to save a decrypt-failure placeholder over the stored ciphertext', async () => {
+      const placeholder = {
+        id: 'a', timestamp: 1, content: 'Error: Could not decrypt memory.', tags: [],
+        isPinned: true, _decryptFailed: true,
+      } as Memory;
+
+      await expect(saveMemory(placeholder)).rejects.toThrow(/undecryptable/);
+      expect(mockStore.put).not.toHaveBeenCalled();
+    });
+  });
+
   describe('saveMemory', () => {
     it('should encrypt and save a memory', async () => {
       const memory: Memory = { 
@@ -193,6 +218,85 @@ describe('storageService', () => {
       expect(mockStore.put).not.toHaveBeenCalledWith(expect.objectContaining({
         content: 'test'
       }));
+    });
+  });
+
+  describe('saveMemory with blanked attachment data', () => {
+    // The stored copy of the note, as getMemory will decrypt it.
+    const stubStored = async (storedData: Record<string, unknown>) => {
+      const { decryptData } = await import('./encryptionService');
+      (decryptData as any).mockResolvedValueOnce(storedData);
+      const getRequest: any = { result: { id: 'a', timestamp: 1, encryptedData: { cipherText: 'c', iv: 'i' } }, onsuccess: null, onerror: null };
+      mockStore.get.mockImplementation(() => {
+        setTimeout(() => { if (getRequest.onsuccess) getRequest.onsuccess(); }, 0);
+        return getRequest;
+      });
+      mockDB.transaction.mockImplementation(() => {
+        const tx = { ...mockTransaction, oncomplete: null };
+        setTimeout(() => { if (tx.oncomplete) (tx.oncomplete as any)(); }, 0);
+        return tx;
+      });
+    };
+
+    const encryptedInput = async () => {
+      const { encryptData } = await import('./encryptionService');
+      return (encryptData as any).mock.calls.at(-1)[0];
+    };
+
+    it('puts stored attachment data back when a mid-sync copy is saved', async () => {
+      await stubStored({
+        content: 'note', tags: [],
+        attachments: [
+          { id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: 'data:image/png;base64,AAAA' },
+          { id: 'att-2', type: 'file', mimeType: 'application/pdf', name: 'b.pdf', data: 'data:application/pdf;base64,BBBB' },
+        ],
+      });
+
+      await saveMemory({
+        id: 'a', timestamp: 2, content: 'note', tags: [], isPinned: true, _attachmentsDeferred: true,
+        attachments: [
+          { id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: '' },
+          { id: 'att-2', type: 'file', mimeType: 'application/pdf', name: 'b.pdf', data: '' },
+        ],
+      } as Memory);
+
+      const saved = await encryptedInput();
+      expect(saved.attachments.map((a: any) => a.data)).toEqual(['data:image/png;base64,AAAA', 'data:application/pdf;base64,BBBB']);
+      expect(saved.isPinned).toBe(true);
+      expect(saved._attachmentsDeferred).toBeUndefined();
+    });
+
+    it('does not bring back an attachment the caller removed', async () => {
+      await stubStored({
+        content: 'note', tags: [],
+        attachments: [
+          { id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: 'AAAA' },
+          { id: 'att-2', type: 'image', mimeType: 'image/png', name: 'b.png', data: 'BBBB' },
+        ],
+      });
+
+      await saveMemory({
+        id: 'a', timestamp: 2, content: 'note', tags: [],
+        attachments: [{ id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: '' }],
+      } as Memory);
+
+      const saved = await encryptedInput();
+      expect(saved.attachments).toEqual([{ id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: 'AAAA' }]);
+    });
+
+    it('does not read the stored note when every attachment has its data', async () => {
+      mockDB.transaction.mockImplementation(() => {
+        const tx = { ...mockTransaction, oncomplete: null };
+        setTimeout(() => { if (tx.oncomplete) (tx.oncomplete as any)(); }, 0);
+        return tx;
+      });
+
+      await saveMemory({
+        id: 'a', timestamp: 2, content: 'note', tags: [],
+        attachments: [{ id: 'att-1', type: 'image', mimeType: 'image/png', name: 'a.png', data: 'AAAA' }],
+      } as Memory);
+
+      expect(mockStore.get).not.toHaveBeenCalled();
     });
   });
 

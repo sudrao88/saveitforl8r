@@ -281,11 +281,11 @@ export const resolvePlacesWithMaps = async (ai, model, places, location, signal)
   };
   const toolConfig = buildMapsToolConfig(location);
   if (toolConfig) config.toolConfig = toolConfig;
+  if (signal) config.abortSignal = signal;
   const response = await ai.models.generateContent({
     model,
     contents: [{ role: 'user', parts: [{ text: `PLACES:\n${list}` }] }],
     config,
-    requestOptions: { signal },
   });
   return extractMapsPlaces(response);
 };

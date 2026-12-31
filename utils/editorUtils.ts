@@ -120,6 +120,21 @@ export const sanitizePastedHtml = (html: string): string => {
     return container.innerHTML;
 };
 
+/**
+ * Make stored note HTML safe to put in the DOM. Note content is not trusted:
+ * it can arrive from Drive sync, a CSV import or an older build, none of which
+ * sanitise it. Call this at every sink — rendering a card (innerHTML) and
+ * loading the editor — not only when the content is first typed or pasted.
+ * Anything outside the formatting allow-list, and every attribute except a
+ * safe link href, is dropped.
+ */
+export const sanitizeNoteHtml = (html: string): string => {
+    if (!html) return '';
+    // Plain text with no markup or entities has nothing to strip.
+    if (!/[<&]/.test(html)) return html;
+    return sanitizePastedHtml(html);
+};
+
 /** Extract hashtags from text/HTML content and return as deduplicated tag strings (without #). */
 export const extractHashtags = (content: string): string[] => {
     // Use DOMParser to strip HTML tags and decode all entities in one step

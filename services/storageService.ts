@@ -2,6 +2,7 @@
 import { Memory, Moment, CalendarEvent, TodoItem } from '../types.ts';
 import { encryptData, decryptData, decryptBatch, EncryptedPayload } from './encryptionService';
 import { storage } from './platform';
+import { isAttachmentDataMissing, restoreAttachmentData } from '../utils/attachmentUtils';
 
 const DB_NAME = 'SaveItForL8rDB';
 const STORE_NAME = 'memories';
@@ -177,6 +178,19 @@ export const normalizeMoment = (raw: Moment): Moment => {
   return moment as Moment;
 };
 
+// Stand-in for a record whose ciphertext can't be read with the current key.
+// The ciphertext stays in IndexedDB untouched; `_decryptFailed` keeps this
+// stand-in from being saved over it or uploaded to Drive.
+const undecryptablePlaceholder = (stored: StoredMemory): Memory => normalizeMemory({
+  id: stored.id,
+  timestamp: stored.timestamp,
+  content: "Error: Could not decrypt memory.",
+  tags: [],
+  // failed_server (not failed_submit) so it isn't auto-retried when online.
+  enrichmentStatus: 'failed_server',
+  _decryptFailed: true,
+});
+
 // Helper: Convert StoredMemory to Application Memory
 const rehydrateMemory = async (stored: StoredMemory): Promise<Memory> => {
   if (stored.encryptedData) {
@@ -189,13 +203,7 @@ const rehydrateMemory = async (stored: StoredMemory): Promise<Memory> => {
       });
     } catch (e: any) {
       console.error(`Failed to decrypt memory ${stored.id}`, e);
-      return normalizeMemory({
-        id: stored.id,
-        timestamp: stored.timestamp,
-        content: "Error: Could not decrypt memory.",
-        tags: [],
-        enrichmentStatus: 'failed_server',
-      });
+      return undecryptablePlaceholder(stored);
     }
   }
   return normalizeMemory(stored as unknown as Memory);
@@ -235,15 +243,7 @@ export const getMemories = async (): Promise<Memory[]> => {
           memories.push(normalizeMemory({ id: stored.id, timestamp: stored.timestamp, ...result.data }));
         } else {
           console.error(`Failed to decrypt memory ${stored.id}`, result?.error);
-          memories.push(normalizeMemory({
-            id: stored.id,
-            timestamp: stored.timestamp,
-            content: "Error: Could not decrypt memory.",
-            tags: [],
-            // Decryption failure is non-retryable — the encrypted data is gone/corrupt.
-            // Surface as failed_server (not failed_submit) so we don't auto-retry on online.
-            enrichmentStatus: 'failed_server',
-          }));
+          memories.push(undecryptablePlaceholder(stored));
         }
       } else {
         memories.push(normalizeMemory(stored as unknown as Memory));
@@ -272,8 +272,59 @@ export const getMemory = async (id: string): Promise<Memory | null> => {
   } catch (error) { return null; }
 };
 
-export const saveMemory = async (memory: Memory): Promise<void> => {
-  const { id, timestamp, ...sensitiveData } = memory;
+/**
+ * Fetch one stored ciphertext, for checking that a key can read existing data
+ * before it replaces the current one. Null when nothing encrypted is stored.
+ */
+export const getEncryptedSample = async (): Promise<EncryptedPayload | null> => {
+  try {
+    const dbInstance = await openDB();
+    return await new Promise<EncryptedPayload | null>((resolve, reject) => {
+      const tx = dbInstance.transaction(STORE_NAME, 'readonly');
+      const request = tx.objectStore(STORE_NAME).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return resolve(null);
+        const stored = cursor.value as StoredMemory;
+        if (stored.encryptedData) return resolve(stored.encryptedData);
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+    });
+  } catch (error) {
+    console.error('Failed to read an encrypted sample', error);
+    return null;
+  }
+};
+
+/**
+ * A note shown while a sync is still downloading has its attachment bytes
+ * blanked (`_attachmentsDeferred`). If such a copy reaches a save, put the
+ * stored bytes back so the blanks never replace the real data.
+ */
+const withStoredAttachmentData = async (memory: Memory): Promise<Memory> => {
+  const blankAttachments = memory.attachments?.some(isAttachmentDataMissing) ?? false;
+  const blankImage = memory._attachmentsDeferred === true && memory.image === '';
+  if (memory.isDeleted || (!blankAttachments && !blankImage)) return memory;
+  const stored = await getMemory(memory.id);
+  if (!stored || stored._decryptFailed) return memory;
+  return {
+    ...memory,
+    attachments: restoreAttachmentData(memory.attachments, stored.attachments),
+    ...(blankImage && stored.image ? { image: stored.image } : {}),
+  };
+};
+
+export const saveMemory = async (input: Memory): Promise<void> => {
+  const memory = await withStoredAttachmentData(input);
+  // _attachmentsDeferred is a display flag and is never stored.
+  const { id, timestamp, _decryptFailed, _attachmentsDeferred: _deferred, ...sensitiveData } = memory;
+  // A decrypt-failure placeholder must never replace the stored ciphertext:
+  // the real note is still in there and readable with the right key. Deleting
+  // is the one write the user can still make to such a note.
+  if (_decryptFailed && !memory.isDeleted) {
+    throw new Error(`Refusing to overwrite undecryptable memory ${id}`);
+  }
   const encryptedPayload = await encryptData(sensitiveData);
   const storedItem: StoredMemory = { id, timestamp, encryptedData: encryptedPayload };
   const dbInstance = await openDB();

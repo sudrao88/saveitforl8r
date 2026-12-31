@@ -17,6 +17,7 @@ import {
 import { Memory, Attachment, Moment, CalendarEvent, TodoItem } from '../types';
 import { useAuth } from '../hooks/useAuth';
 import { storage } from '../services/platform';
+import { SNAPSHOT_KEY, LAST_SYNC_KEY, ensureSyncStateOwner, resetSyncState } from '../services/syncState';
 import { enqueue as bgSyncEnqueue, peekAll as bgSyncPeekAll, remove as bgSyncRemove } from '../services/backgroundSyncQueue';
 import { startForegroundSync, updateForegroundSyncProgress, stopForegroundSync } from '../services/nativeBackgroundSync';
 
@@ -41,8 +42,6 @@ interface SyncContextType {
 
 const SyncContext = createContext<SyncContextType | undefined>(undefined);
 
-const SNAPSHOT_KEY = 'gdrive_remote_snapshot';
-const LAST_SYNC_KEY = 'gdrive_last_sync_time';
 // One-time marker: pre-v113 builds shipped uploadFile without
 // `fields=modifiedTime`, so every single-file/moment/event/todo upload silently
 // left the snapshot stale. The old code self-healed via a second listAllFiles
@@ -418,6 +417,38 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const syncStatusTimersRef = useRef<Map<string, NodeJS.Timeout>>(new Map());
   const onSyncProgressRef = useRef<(() => void) | undefined>(undefined);
   const onMemorySyncedRef = useRef<((memory: Memory) => void) | undefined>(undefined);
+  // Single-item syncs requested while another sync held the mutex. Keyed by id
+  // so only the latest version of each item is sent once the mutex is free.
+  const pendingMemorySyncsRef = useRef<Map<string, Memory>>(new Map());
+  const pendingMomentSyncsRef = useRef<Map<string, Moment>>(new Map());
+  const performSingleSyncRef = useRef<(memory: Memory) => Promise<void>>(async () => {});
+  const performMomentSyncRef = useRef<(moment: Moment) => Promise<void>>(async () => {});
+
+  const drainPendingSyncs = useCallback(async () => {
+      if (isSyncingRef.current) return;
+      const memories = Array.from(pendingMemorySyncsRef.current.values());
+      const moments = Array.from(pendingMomentSyncsRef.current.values());
+      pendingMemorySyncsRef.current.clear();
+      pendingMomentSyncsRef.current.clear();
+      // If another sync takes the mutex mid-drain, these calls re-queue the
+      // item and that sync drains it when it finishes.
+      for (const queued of memories) {
+          try {
+              // Send the note as it is stored now, not as it was when queued:
+              // the sync that just finished may have deleted or replaced it.
+              const stored = await getMemory(queued.id);
+              // Gone locally: nothing to upload. A queued delete still runs,
+              // to clear any copy left on Drive.
+              if (!stored && !queued.isDeleted) continue;
+              await performSingleSyncRef.current(stored ?? queued);
+          } catch {
+              // Already logged and surfaced via the note's sync status.
+          }
+      }
+      for (const moment of moments) {
+          await performMomentSyncRef.current(moment);
+      }
+  }, []);
 
   const setOnSyncProgress = useCallback((cb: (() => void) | undefined) => {
     onSyncProgressRef.current = cb;
@@ -456,6 +487,9 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       // When enrichment eventually completes, the note is re-uploaded with the
       // enriched data; the duplicate write is a small bandwidth cost in
       // exchange for data safety.
+      // A note we couldn't decrypt is a placeholder, not the note. Uploading it
+      // would replace the good copy on Drive.
+      if (memory._decryptFailed) return;
       try {
           const filename = `${memory.id}.json`;
           const remoteFile = await findFileByName(filename);
@@ -517,7 +551,11 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       }
   }, []);
 
-  const doDeltaSync = useCallback(async (previousSnapshot: Record<string, string>, callbacks?: ExecuteSyncCallbacks) => {
+  const doDeltaSync = useCallback(async (initialSnapshot: Record<string, string>, callbacks?: ExecuteSyncCallbacks) => {
+    let previousSnapshot = initialSnapshot;
+    // Recorded before local data is read: anything edited while this sync runs
+    // has a later timestamp, so the next sync still sees it as changed.
+    const syncStartedAt = Date.now();
     const localMemories = await getMemories();
     const localMap = new Map(localMemories.map(m => [m.id, m]));
 
@@ -549,6 +587,27 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             const list = duplicatesByName.get(noteId) || [];
             list.push(f);
             duplicatesByName.set(noteId, list);
+        }
+    }
+
+    // Drive is empty but the snapshot says several items we still hold used to
+    // be there. That is what a wiped or replaced app-data folder looks like,
+    // not a run of deletes from another device (each of those removes one
+    // file). Treat Drive as unseen so local data is uploaded, not deleted.
+    if (remoteFiles.length === 0) {
+        const hasLiveLocal = (noteId: string): boolean => {
+            const local =
+                noteId.startsWith('event-') ? localEventMap.get(noteId) :
+                noteId.startsWith('todo-') ? localTodoMap.get(noteId) :
+                noteId.startsWith('moment-') ? localMomentMap.get(noteId) :
+                localMap.get(noteId);
+            return !!local && !local.isDeleted;
+        };
+        const wouldDeleteLocally = Object.keys(previousSnapshot).filter(hasLiveLocal).length;
+        if (wouldDeleteLocally > 1) {
+            console.warn(`[Sync] Drive is empty but ${wouldDeleteLocally} synced items exist locally; keeping local data`);
+            await resetSyncState();
+            previousSnapshot = {};
         }
     }
 
@@ -649,6 +708,10 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         const local = localMap.get(noteId);
 
+        // Undecryptable local copy: leave both sides alone. The ciphertext may
+        // become readable again once the right key is restored.
+        if (local?._decryptFailed) continue;
+
         if (local?.isDeleted) {
             pushDeleteRemote(noteId, remoteFile.id);
             plan.toHardDeleteLocal.push(noteId);
@@ -712,6 +775,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     for (const local of localMemories) {
         if (handled.has(local.id)) continue;
+        if (local._decryptFailed) continue;
 
         if (local.isDeleted) {
             const remote = remoteMap.get(local.id);
@@ -820,11 +884,17 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
     const errorSet = new Set(errors);
     for (const id of errorSet) delete nextSnapshot[id];
+    // A note this device can't decrypt was skipped, not synced. Keep it out of
+    // the snapshot so its Drive copy is looked at again on every sync, and is
+    // merged in as soon as the local copy becomes readable.
+    for (const local of localMemories) {
+        if (local._decryptFailed) delete nextSnapshot[local.id];
+    }
 
     await storage.set(SNAPSHOT_KEY, JSON.stringify(nextSnapshot));
 
     if (errors.length === 0) {
-        await storage.set(LAST_SYNC_KEY, Date.now().toString());
+        await storage.set(LAST_SYNC_KEY, syncStartedAt.toString());
     } else {
         console.error(`[Sync] ${errors.length} item(s) failed:`, errors);
         throw new Error(`Failed to sync ${errors.length} items`);
@@ -858,6 +928,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
             try {
                 await getAccessToken();
+                await ensureSyncStateOwner();
                 let previousSnapshot: Record<string, string> = {};
                 try {
                     const snapshotJSON = await storage.get(SNAPSHOT_KEY);
@@ -940,14 +1011,19 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                 setIsSyncing(false);
                 setIsSyncingDownload(false);
                 isSyncingRef.current = false;
+                void drainPendingSyncs();
             }
         }, SYNC_DEBOUNCE_MS);
     });
-  }, [doDeltaSync, getAccessToken]);
+  }, [doDeltaSync, getAccessToken, drainPendingSyncs]);
 
   const performMomentSync = useCallback(async (moment: Moment) => {
       const linked = await checkIsLinked();
-      if (isSyncingRef.current || !linked) return;
+      if (!linked) return;
+      if (isSyncingRef.current) {
+          pendingMomentSyncsRef.current.set(moment.id, moment);
+          return;
+      }
 
       // Tombstone path mirrors performSingleSync: hold the global sync mutex so
       // a manual delta sync can't run concurrently with the delete-from-Drive
@@ -961,6 +1037,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       try {
           await getAccessToken();
+          await ensureSyncStateOwner();
 
           if (moment.isDeleted) {
               // Mirror the note deletion path (performSingleSync): delete the
@@ -1000,9 +1077,10 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           if (moment.isDeleted) {
               setIsSyncing(false);
               isSyncingRef.current = false;
+              void drainPendingSyncs();
           }
       }
-  }, [syncMomentInternal, getAccessToken]);
+  }, [syncMomentInternal, getAccessToken, drainPendingSyncs]);
 
   const performCalendarEventsSync = useCallback(async (events: CalendarEvent[]) => {
       const linked = await checkIsLinked();
@@ -1010,6 +1088,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       try {
           await getAccessToken();
+          await ensureSyncStateOwner();
 
           const snapshotJSON = await storage.get(SNAPSHOT_KEY);
           const snapshot = snapshotJSON ? JSON.parse(snapshotJSON) : {};
@@ -1046,6 +1125,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
       try {
           await getAccessToken();
+          await ensureSyncStateOwner();
 
           const snapshotJSON = await storage.get(SNAPSHOT_KEY);
           const snapshot = snapshotJSON ? JSON.parse(snapshotJSON) : {};
@@ -1078,13 +1158,20 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const performSingleSync = useCallback(async (memory: Memory) => {
       const linked = await checkIsLinked();
-      if (isSyncingRef.current || !linked) return;
+      if (!linked) return;
+      if (isSyncingRef.current) {
+          // Don't drop it: the running sync planned from data read before this
+          // change, so it won't upload it. Send it when the mutex is free.
+          pendingMemorySyncsRef.current.set(memory.id, memory);
+          return;
+      }
 
       updateSyncStatus(memory.id, 'syncing');
       setIsSyncing(true);
       isSyncingRef.current = true;
       try {
           await getAccessToken();
+          await ensureSyncStateOwner();
 
           if (memory.isDeleted) {
               // Delete every Drive file matching the name — duplicates can
@@ -1113,8 +1200,14 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       } finally {
           setIsSyncing(false);
           isSyncingRef.current = false;
+          void drainPendingSyncs();
       }
-  }, [syncFileInternal, getAccessToken, updateSyncStatus]);
+  }, [syncFileInternal, getAccessToken, updateSyncStatus, drainPendingSyncs]);
+
+  useEffect(() => {
+      performSingleSyncRef.current = performSingleSync;
+      performMomentSyncRef.current = performMomentSync;
+  }, [performSingleSync, performMomentSync]);
 
   const retrySyncFile = useCallback(async (memoryId: string) => {
       const memory = await getMemory(memoryId);
@@ -1126,6 +1219,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       updateSyncStatus(memoryId, 'syncing');
       try {
           await getAccessToken();
+          await ensureSyncStateOwner();
           await syncFileInternal(memory);
           updateSyncStatus(memoryId, 'synced');
       } catch (e: any) {
@@ -1204,6 +1298,7 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             if (driveOps.length === 0) return;
 
             await getAccessToken();
+            await ensureSyncStateOwner();
             for (const op of driveOps) {
                 try {
                     const { filename, content, existingFileId } = op.payload;

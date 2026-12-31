@@ -15,6 +15,11 @@ export const ALLOWED_MIME_TYPES = [
 /** Must match MAX_ATTACHMENTS in utils/attachmentUtils.ts. */
 export const MAX_ATTACHMENTS = 20;
 
+// Inline (base64) attachment cap. The whole request must fit Cloud Run's 32 MB
+// body limit, so nothing larger can arrive inline; bigger files go through the
+// chunked upload route and are referenced by fileUri.
+const MAX_INLINE_ATTACHMENT_CHARS = 32_000_000;
+
 export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Gemini File API URIs follow this pattern. */
@@ -58,8 +63,11 @@ export const validateEnrichInput = (req, res, next) => {
       if (!att.data && !att.fileUri) {
         return res.status(400).json({ error: 'Attachment must have either data or fileUri' });
       }
-      if (att.data && att.data.length > 70_000_000) {
-        return res.status(400).json({ error: 'Attachment data too large (max ~52MB base64)' });
+      if (att.data !== undefined && typeof att.data !== 'string') {
+        return res.status(400).json({ error: 'Attachment data must be a string' });
+      }
+      if (att.data && att.data.length > MAX_INLINE_ATTACHMENT_CHARS) {
+        return res.status(400).json({ error: 'Attachment data too large (max ~24MB inline; larger files use chunked upload)' });
       }
       if (att.fileUri) {
         if (typeof att.fileUri !== 'string') {

@@ -8,7 +8,7 @@ import { isNative } from '../services/platform';
 import { Keyboard } from '@capacitor/keyboard';
 import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
 import { useDeferredAutoFocus } from '../hooks/useDeferredAutoFocus';
-import { escapeHtml, looksLikeMarkdown, parseChecklistMarkdown, sanitizePastedHtml, hasRichFormatting, extractHashtags, mergeTagsWithHashtags, containsUrl, linkifyUrls, handleEditorKeyDown, checkActiveFormats, execFormatCommand, formatsEqual, isEditorEmpty } from '../utils/editorUtils';
+import { escapeHtml, looksLikeMarkdown, parseChecklistMarkdown, sanitizePastedHtml, sanitizeNoteHtml, hasRichFormatting, extractHashtags, mergeTagsWithHashtags, containsUrl, linkifyUrls, handleEditorKeyDown, checkActiveFormats, execFormatCommand, formatsEqual, isEditorEmpty } from '../utils/editorUtils';
 import { processFileInputs, MAX_FILE_SIZE_BYTES, MAX_ATTACHMENTS } from '../utils/attachmentUtils';
 import { prefetchLocation, resolveLocation } from '../utils/locationUtils';
 import FormattingToolbar from './FormattingToolbar';
@@ -60,11 +60,14 @@ const NewMemoryPage: React.FC<NewMemoryPageProps> = ({ onClose, onCreate, onUpda
     return [];
   };
 
-  const getInitialContent = (): string => {
-    if (editMemory?.content) return editMemory.content;
-    if (initialContent?.text) return initialContent.text;
-    return '';
-  };
+  // Computed once. Rich-text content is sanitised before it reaches the
+  // editor's innerHTML: an existing note or shared text is untrusted. Checklist
+  // HTML is left as is — it is parsed into items, never inserted as markup.
+  const [safeInitialContent] = useState((): string => {
+    const raw = editMemory?.content || initialContent?.text || '';
+    return raw.startsWith('<ul class="checklist">') ? raw : sanitizeNoteHtml(raw);
+  });
+  const getInitialContent = (): string => safeInitialContent;
 
   const [attachments, setAttachments] = useState<Attachment[]>(getInitialAttachments);
   const [tags, setTags] = useState<string[]>(getInitialTags);
@@ -139,15 +142,15 @@ const NewMemoryPage: React.FC<NewMemoryPageProps> = ({ onClose, onCreate, onUpda
     if (!isInitialized.current) {
         let initialText = '';
         if (editMemory?.content && !editMemory.content.startsWith('<ul class="checklist">')) {
-            initialText = editMemory.content;
+            initialText = safeInitialContent;
         } else if (initialContent?.text) {
-            initialText = initialContent.text.replace(/\n/g, '<br>');
+            initialText = safeInitialContent.replace(/\n/g, '<br>');
         }
         editorRef.current.innerHTML = initialText;
         setIsEmpty(!initialText);
         isInitialized.current = true;
     }
-  }, [isChecklistMode, initialContent, editMemory]);
+  }, [isChecklistMode, initialContent, editMemory, safeInitialContent]);
 
   useDeferredAutoFocus(editorRef, { enabled: !isChecklistMode });
 
@@ -389,7 +392,7 @@ const NewMemoryPage: React.FC<NewMemoryPageProps> = ({ onClose, onCreate, onUpda
     if (isChecklistMode) {
         finalContent = serializeChecklistToHtml(checklistItems);
     } else {
-        finalContent = editorRef.current?.innerHTML || '';
+        finalContent = sanitizeNoteHtml(editorRef.current?.innerHTML || '');
     }
 
     if ((!finalContent.trim() && attachments.length === 0) || isProcessing) return;

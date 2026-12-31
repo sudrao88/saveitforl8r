@@ -84,23 +84,7 @@
     <!-- Theme init: apply user preference synchronously before splash paints so
          there's no flash of dark while loading on light theme (and vice versa).
          Must run before splash.css is applied — placed before the stylesheet link. -->
-    <script>
-      (function() {
-        try {
-          var stored = localStorage.getItem('theme-preference'); // 'light' | 'dark' | 'system' | null
-          var resolved;
-          if (stored === 'light' || stored === 'dark') {
-            resolved = stored;
-          } else {
-            // system (default) — match OS preference
-            resolved = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
-          }
-          document.documentElement.setAttribute('data-theme', resolved);
-          var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', resolved === 'light' ? '#ffffff' : '#000000');
-        } catch (e) { /* localStorage unavailable — fall back to dark default */ }
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
 
     <!-- Fonts (self-hosted for offline-first, instant launch) -->
     <link rel="preload" href="/fonts/ShantellSans-Variable.woff2" as="font" type="font/woff2" crossorigin>
@@ -130,65 +114,6 @@
       </div>
     </noscript>
     <script type="module" src="/index.tsx"></script>
-    <script>
-       // Stuck-state detection: if React hasn't mounted within 5s, show a
-       // message so the user knows the app is alive and can retry.
-       // On web this usually means JS bundles failed to load (offline/lie-fi).
-       // On native this can happen if the WebView reload (OTA) breaks assets.
-       (function() {
-         var isNative = window.Capacitor && window.Capacitor.isNativePlatform();
-         var STUCK_TIMEOUT = isNative ? 8000 : 5000;
-         var timer = setTimeout(function() {
-           var root = document.getElementById('root');
-           // React replaces the splash-container children on mount.
-           // If splash-logo still exists, React hasn't mounted yet.
-           if (root && root.querySelector('.splash-logo')) {
-             var msg = document.createElement('div');
-             msg.className = 'splash-offline-msg';
-             if (isNative) {
-               msg.innerHTML = '<p>Having trouble loading\u2026</p>'
-                 + '<p class="splash-offline-subtext">Tap below to reload the app</p>'
-                 + '<button onclick="location.reload()" class="splash-retry-btn">Reload</button>';
-             } else {
-               msg.innerHTML = '<p>Waiting for network\u2026</p>'
-                 + '<p class="splash-offline-subtext">The app will load automatically when connection improves</p>'
-                 + '<button onclick="location.reload()" class="splash-retry-btn">Retry Now</button>';
-             }
-             root.appendChild(msg);
-           }
-         }, STUCK_TIMEOUT);
-         // Cancel timer once React mounts (it removes .splash-logo)
-         var obs = new MutationObserver(function() {
-           if (!document.querySelector('.splash-logo')) {
-             clearTimeout(timer);
-             obs.disconnect();
-           }
-         });
-         obs.observe(document.getElementById('root'), { childList: true, subtree: true });
-       })();
-    </script>
-    <script>
-       if ('serviceWorker' in navigator) {
-         window.addEventListener('load', () => {
-           // Skip service worker on native platforms (Capacitor).
-           // Capacitor serves assets locally via its own WebViewClient;
-           // the SW's network-first navigation strategy conflicts with this
-           // and causes "Web page not available" or broken asset loading on first launch.
-           if (window.Capacitor && window.Capacitor.isNativePlatform()) {
-             // Unregister any previously registered service workers
-             navigator.serviceWorker.getRegistrations().then(registrations => {
-               registrations.forEach(reg => reg.unregister());
-             });
-             console.log('SW skipped: running on native platform');
-             return;
-           }
-           navigator.serviceWorker.register('/sw.js').then(registration => {
-             console.log('SW registered: ', registration);
-           }).catch(registrationError => {
-             console.log('SW registration failed: ', registrationError);
-           });
-         });
-       }
-    </script>
+    <script src="/boot.js"></script>
   </body>
 </html>

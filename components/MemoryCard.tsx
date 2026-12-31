@@ -10,6 +10,7 @@ import RecipeCalculatorDialog from './RecipeCalculatorDialog';
 import PlacesMapSheet from './PlacesMapSheet';
 import { notePlaces } from '../utils/mapPlaces';
 import { noteTitle } from '../utils/noteLabels';
+import { sanitizeNoteHtml } from '../utils/editorUtils';
 import { isMapsConfigured } from '../services/googleMaps';
 
 interface EnrichmentSectionProps {
@@ -480,6 +481,13 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
   const showErrorOverlay = isFailed && onRetry && !showSignInOverlay;
 
   const isChecklist = memory.content?.startsWith('<ul class="checklist">') ?? false;
+
+  // Sanitised here, at the innerHTML sink, because stored content is untrusted
+  // (Drive sync, CSV import, older builds). Checklists render through React.
+  const contentHtml = useMemo(
+      () => (isChecklist ? '' : linkifyHtml(sanitizeNoteHtml(memory.content || ''))),
+      [memory.content, isChecklist]
+  );
   
   const handleToggleCheck = (id: string) => {
       if (!onUpdate) return;
@@ -497,7 +505,7 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
       return (
           <div
             className="rich-editor max-w-none text-(--color-text-primary) font-normal leading-relaxed break-words text-sm"
-            dangerouslySetInnerHTML={{ __html: linkifyHtml(memory.content) }}
+            dangerouslySetInnerHTML={{ __html: contentHtml }}
           />
       );
   };

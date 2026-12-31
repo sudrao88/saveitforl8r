@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractHashtags, mergeTagsWithHashtags, containsUrl, linkifyUrls } from './editorUtils';
+import { extractHashtags, mergeTagsWithHashtags, containsUrl, linkifyUrls, sanitizeNoteHtml } from './editorUtils';
 
 describe('extractHashtags', () => {
   it('extracts a single hashtag', () => {
@@ -117,5 +117,31 @@ describe('mergeTagsWithHashtags', () => {
 
   it('returns hashtags when no existing tags', () => {
     expect(mergeTagsWithHashtags([], ['new', 'tags'])).toEqual(['new', 'tags']);
+  });
+});
+
+describe('sanitizeNoteHtml', () => {
+  it('returns plain text untouched', () => {
+    expect(sanitizeNoteHtml('just a note, 2 > 1? no: plain')).toBe('just a note, 2 > 1? no: plain');
+    expect(sanitizeNoteHtml('')).toBe('');
+  });
+
+  it('drops elements and attributes that can run script', () => {
+    const out = sanitizeNoteHtml(
+      '<p onclick="x()">hi</p><img src=x onerror="x()"><script>x()</script><iframe src="//evil"></iframe><svg onload="x()"></svg>'
+    );
+    expect(out).toContain('<p>hi</p>');
+    expect(out).not.toMatch(/onclick|onerror|onload|<img|<script|<iframe|<svg/i);
+  });
+
+  it('keeps safe links and removes script URLs', () => {
+    expect(sanitizeNoteHtml('<a href="https://example.com">ok</a>')).toContain('href="https://example.com"');
+    expect(sanitizeNoteHtml('<a href="javascript:x()">bad</a>')).not.toContain('javascript:');
+    expect(sanitizeNoteHtml('<a href=" JaVaScRiPt:x()">bad</a>')).not.toMatch(/javascript:/i);
+  });
+
+  it('is stable when applied twice', () => {
+    const once = sanitizeNoteHtml('<p><b>bold</b> &amp; <i>italic</i><br>line</p><ul><li>one</li></ul>');
+    expect(sanitizeNoteHtml(once)).toBe(once);
   });
 });

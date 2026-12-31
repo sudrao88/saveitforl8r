@@ -30,9 +30,12 @@ import { createMomentRouter } from './routes/moment.js';
 import { createPushRouter } from './routes/push.js';
 import { createUploadRouter } from './routes/upload.js';
 import { createConcurrencyLimiter } from './lib/concurrency.js';
+import { authenticateRequest } from './middleware/auth.js';
 
 const app = express();
 const PORT = process.env.PORT || 8081;
+const JSON_BODY_LIMIT = '32mb';
+const UNAUTHENTICATED_BODY_LIMIT_BYTES = 1024 * 1024;
 const GEMINI_TIMEOUT_MS = 60_000;
 
 // --- Gemini API setup ---
@@ -108,13 +111,29 @@ app.use(
 );
 
 app.use(compression());
-app.use(express.json({ limit: '75mb' }));
 
 // Attach an anonymous request ID for log correlation
 app.use((req, _res, next) => {
   req.requestId = crypto.randomBytes(8).toString('hex');
   next();
 });
+
+// Don't buffer and parse a large body for a caller we haven't identified:
+// anything past a small size (or of undeclared size) must carry a valid token
+// first. Routes still run authenticateRequest themselves; the token cache
+// makes that second check free.
+app.use((req, res, next) => {
+  const declared = Number(req.headers['content-length']);
+  const hasBody = req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined;
+  if (!hasBody || (Number.isFinite(declared) && declared <= UNAUTHENTICATED_BODY_LIMIT_BYTES)) {
+    return next();
+  }
+  return authenticateRequest(req, res, next);
+});
+
+// Cloud Run rejects request bodies over 32 MB before they reach us, so a
+// higher limit here would only apply to callers that bypass it.
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // --- Health check ---
 
@@ -146,7 +165,10 @@ app.get('/health', healthLimiter, async (_req, res) => {
 
 // --- Mount route modules ---
 
-const sharedDeps = { ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter };
+// Routes register work to finish before the process exits (see shutdown).
+const shutdownHooks = [];
+
+const sharedDeps = { ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter, shutdownHooks };
 
 app.use('/api/enrich', createEnrichRouter(sharedDeps));
 app.use('/api/assistant', createAssistantRouter(sharedDeps));
@@ -160,20 +182,30 @@ app.use('/api/moment', createMomentRouter(sharedDeps));
 
 const server = app.listen(PORT, '0.0.0.0', () => console.log(`Proxy on ${PORT}`));
 
-const SHUTDOWN_TIMEOUT_MS = 30_000;
+// Cloud Run sends SIGTERM and then kills the container 10 seconds later, so
+// everything here has to finish inside that window.
+const SHUTDOWN_TIMEOUT_MS = 9_000;
 
+let shuttingDown = false;
 const shutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`[Shutdown] ${signal} received — draining connections…`);
   const forceTimer = setTimeout(() => {
     console.error('[Shutdown] Forceful exit after timeout.');
     process.exit(1);
   }, SHUTDOWN_TIMEOUT_MS);
   forceTimer.unref();
-  server.close(() => {
+
+  const hooksDone = Promise.allSettled(shutdownHooks.map((hook) => hook()));
+  server.close(async () => {
+    await hooksDone;
     clearTimeout(forceTimer);
     console.log('[Shutdown] HTTP server closed. Exiting.');
     process.exit(0);
   });
+  // Idle keep-alive connections would otherwise hold close() open until the timeout.
+  server.closeIdleConnections?.();
 };
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
