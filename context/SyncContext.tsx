@@ -432,9 +432,15 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       pendingMomentSyncsRef.current.clear();
       // If another sync takes the mutex mid-drain, these calls re-queue the
       // item and that sync drains it when it finishes.
-      for (const memory of memories) {
+      for (const queued of memories) {
           try {
-              await performSingleSyncRef.current(memory);
+              // Send the note as it is stored now, not as it was when queued:
+              // the sync that just finished may have deleted or replaced it.
+              const stored = await getMemory(queued.id);
+              // Gone locally: nothing to upload. A queued delete still runs,
+              // to clear any copy left on Drive.
+              if (!stored && !queued.isDeleted) continue;
+              await performSingleSyncRef.current(stored ?? queued);
           } catch {
               // Already logged and surfaced via the note's sync status.
           }
@@ -878,6 +884,12 @@ export const SyncProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
     const errorSet = new Set(errors);
     for (const id of errorSet) delete nextSnapshot[id];
+    // A note this device can't decrypt was skipped, not synced. Keep it out of
+    // the snapshot so its Drive copy is looked at again on every sync, and is
+    // merged in as soon as the local copy becomes readable.
+    for (const local of localMemories) {
+        if (local._decryptFailed) delete nextSnapshot[local.id];
+    }
 
     await storage.set(SNAPSHOT_KEY, JSON.stringify(nextSnapshot));
 

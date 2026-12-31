@@ -207,6 +207,31 @@ describe('useMemories', () => {
       expect(submittedIds).toEqual(['lost', 'unsent']);
     });
 
+    it('re-submits a note stuck behind the result of an earlier submission', async () => {
+      const stuck = { ...note('stuck', 'submitting'), enrichmentRequestId: 'req-new' };
+      const resubmitted = await setup([stuck], { stuck: { status: 'completed', data: { summary: 'old' }, requestId: 'req-old' } } as any);
+
+      expect(resubmitted).toEqual(['stuck']);
+      expect((geminiService.submitEnrichment as any).mock.calls.map((c: any[]) => c[4])).toEqual(['stuck']);
+    });
+
+    it('checks a recently lost note again once it is old enough, then re-submits it', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const recent = note('recent', 'submitting', Date.now() - 60_000);
+        const resubmitted = await setup([recent], { recent: { status: 'not_found' } });
+
+        expect(resubmitted).toEqual([]);
+        expect(geminiService.submitEnrichment).not.toHaveBeenCalled();
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(62_000); });
+
+        expect((geminiService.submitEnrichment as any).mock.calls.map((c: any[]) => c[4])).toEqual(['recent']);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('leaves in-flight notes alone when the server could not be asked', async () => {
       const resubmitted = await setup([note('unknown', 'processing')], {});
 

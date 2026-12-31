@@ -8,7 +8,8 @@ import { useAuth } from './useAuth';
 import { useEnrichmentPolling } from './useEnrichmentPolling';
 import { trackNoteSaved } from '../services/analytics';
 import { restoreAttachmentData, isAttachmentDataMissing } from '../utils/attachmentUtils';
-import { selectEnrichmentResubmits } from '../utils/enrichmentResume';
+import { selectEnrichmentResubmits, nextResumeCheckDelay } from '../utils/enrichmentResume';
+import { ActiveCounter, createActiveCounter } from '../utils/activeCounter';
 
 export const useMemories = () => {
   const [memories, setMemories] = useState<Memory[]>([]);
@@ -63,7 +64,10 @@ export const useMemories = () => {
   // Abort controllers for in-progress chunked uploads, keyed by memoryId
   const uploadAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   // Notes whose enrichment this session is submitting right now.
-  const activeSubmissionsRef = useRef<Set<string>>(new Set());
+  const activeSubmissionsRef = useRef<ActiveCounter>(createActiveCounter());
+  const resumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resumeEnrichmentsRef = useRef<() => Promise<string[]>>(async () => []);
+  const isMountedRef = useRef(true);
 
   // Cancel all in-progress uploads on unmount
   useEffect(() => {
@@ -320,17 +324,17 @@ export const useMemories = () => {
     tags: string[],
     newMemory: Memory,
   ) => {
-    activeSubmissionsRef.current.add(memoryId);
+    activeSubmissionsRef.current.enter(memoryId);
     try {
       await runUploadAndEnrich(memoryId, text, attachments, location, tags, newMemory);
     } finally {
-      activeSubmissionsRef.current.delete(memoryId);
+      activeSubmissionsRef.current.leave(memoryId);
     }
   }, [runUploadAndEnrich]);
 
   const handleRetry = useCallback(async (id: string) => {
     if (activeSubmissionsRef.current.has(id)) return;
-    activeSubmissionsRef.current.add(id);
+    activeSubmissionsRef.current.enter(id);
     try {
       // Read the stored note, not the on-screen copy: during a sync the
       // on-screen copy has its attachment data blanked.
@@ -370,7 +374,7 @@ export const useMemories = () => {
       // Use the same upload-then-enrich flow as createMemory
       await runUploadAndEnrich(id, memory.content, sendable, memory.location, memory.tags, pendingMemory);
     } finally {
-      activeSubmissionsRef.current.delete(id);
+      activeSubmissionsRef.current.leave(id);
     }
   }, [runUploadAndEnrich]);
 
@@ -380,7 +384,11 @@ export const useMemories = () => {
    * submission was lost or never sent. Notes the server is working on, has a
    * result for, or has given up on are not submitted again.
    */
-  const resumeEnrichments = useCallback(async () => {
+  const resumeEnrichments = useCallback(async (): Promise<string[]> => {
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
     const stored = (await getMemories()).filter(m => !m.isDeleted && !m._decryptFailed);
     const inFlight = stored.filter(m => isMemoryInFlight(m) && !activeSubmissionsRef.current.has(m.id));
     const results = await recoverPending(inFlight);
@@ -388,8 +396,28 @@ export const useMemories = () => {
     const current = (await getMemories()).filter(m => !m.isDeleted && !m._decryptFailed);
     const ids = selectEnrichmentResubmits(current, results, activeSubmissionsRef.current);
     await Promise.all(ids.map(id => handleRetry(id).catch(err => console.error(`[Resume] Retry failed for ${id}:`, err))));
+
+    // A note that looks lost but is too new to re-submit yet (it may still be
+    // on its way to the server) is checked again once it is old enough.
+    const recheckIn = nextResumeCheckDelay(current, results, activeSubmissionsRef.current);
+    if (recheckIn !== null && isMountedRef.current) {
+      resumeTimerRef.current = setTimeout(() => {
+        resumeTimerRef.current = null;
+        resumeEnrichmentsRef.current().catch(err => console.error('[Resume] Re-check failed:', err));
+      }, recheckIn);
+    }
     return ids;
   }, [recoverPending, handleRetry]);
+
+  useEffect(() => { resumeEnrichmentsRef.current = resumeEnrichments; }, [resumeEnrichments]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+    };
+  }, []);
 
   const createMemory = useCallback(async (
     text: string,
@@ -521,7 +549,7 @@ export const useMemories = () => {
       // Submit enrichment and start polling
       startPolling();
 
-      activeSubmissionsRef.current.add(id);
+      activeSubmissionsRef.current.enter(id);
       submitEnrichment(text, attachments, updatedMemory.location, tags, id, updatedMemory.enrichmentRequestId)
         .then(async () => {
             // Server acknowledged — transition submitting → processing.
@@ -549,7 +577,7 @@ export const useMemories = () => {
         // .catch is for unexpected failures inside either handler (e.g. IDB
         // write rejection); without it those surface as unhandled rejections.
         .catch(err => console.error('Update post-submit handler failed:', err))
-        .finally(() => activeSubmissionsRef.current.delete(id));
+        .finally(() => activeSubmissionsRef.current.leave(id));
 
       return Promise.resolve();
   }, [trySyncFile, startPolling]);

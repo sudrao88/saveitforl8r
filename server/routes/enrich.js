@@ -100,6 +100,10 @@ const groundLocations = async ({ ai, model, sanitized, groundedPlaces, detectedU
   }
 };
 
+// Cloud Run allows 10s after SIGTERM and the server exits at 9s. Running
+// jobs get this long to finish before they are marked failed.
+const SHUTDOWN_JOB_GRACE_MS = 6_000;
+
 export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter, shutdownHooks }) => {
   const router = Router();
 
@@ -139,6 +143,24 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
     }
   };
 
+  // Records that a queued job has begun running, so a long queue wait is not
+  // mistaken for a job that died (see isStaleProcessing). Best-effort.
+  const markJobStarted = async (memoryId, userId, requestId) => {
+    if (!db || !memoryId) return;
+    try {
+      const docRef = db.collection(ENRICHMENT_COLLECTION).doc(memoryId);
+      const existing = await docRef.get();
+      if (!existing.exists) return;
+      const data = existing.data();
+      // Only this submission's own 'processing' record is touched.
+      if (data.userId !== userId || data.status !== 'processing') return;
+      if (requestId && data.requestId && data.requestId !== requestId) return;
+      await docRef.update({ startedAt: Date.now() });
+    } catch (err) {
+      console.error(`[Firestore] Failed to mark ${memoryId} as started:`, err.message);
+    }
+  };
+
   // Jobs live only in this process's memory. When the instance is stopped,
   // the ones still queued or running are marked failed so the client can
   // retry them instead of waiting on a result that will never arrive.
@@ -146,7 +168,9 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
     persistEnrichmentResult(job.memoryId, job.userId, status, result, job.requestId));
   if (Array.isArray(shutdownHooks)) {
     shutdownHooks.push(async () => {
-      const failed = await jobTracker.failAll();
+      // Jobs about to finish get a few seconds to record their own result;
+      // the rest of the shutdown window is kept for writing the failures.
+      const failed = await jobTracker.drain(SHUTDOWN_JOB_GRACE_MS);
       if (failed > 0) console.warn(`[Enrich] Shut down with ${failed} unfinished job(s); marked them failed`);
     });
   }
@@ -207,6 +231,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
       // --- Background enrichment processing (concurrency-limited) ---
       aiLimiter.run(async () => {
       const startTime = Date.now();
+      await markJobStarted(memoryId, req.userId, requestId);
       const parts = [];
       const uploadedFileNames = []; // Track Gemini File API uploads for cleanup
 

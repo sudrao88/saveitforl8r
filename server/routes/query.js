@@ -25,11 +25,14 @@ const sanitizeQueryResponse = (parsed) => {
 };
 
 // Firebase Hosting drops a request after 60s, so the primary attempt and the
-// fallback share one budget that ends before that. The primary is cut short
-// enough to leave the fallback a useful amount of time.
-const QUERY_DEADLINE_MS = 50_000;
-const QUERY_PRIMARY_TIMEOUT_MS = 30_000;
-const QUERY_MIN_FALLBACK_MS = 5_000;
+// fallback share one budget that ends before that. The primary gets most of
+// it, since a slow answer is still an answer. The fallback is for a primary
+// that fails outright (overloaded, rate limited), which happens quickly and
+// leaves it nearly the whole budget; after a primary timeout there is too
+// little time left for a second attempt, so none is made.
+const QUERY_DEADLINE_MS = 52_000;
+const QUERY_PRIMARY_TIMEOUT_MS = 48_000;
+const QUERY_MIN_FALLBACK_MS = 8_000;
 
 export const createQueryRouter = ({ ai, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS }) => {
   const router = Router();

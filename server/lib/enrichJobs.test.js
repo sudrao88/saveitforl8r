@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, vi } from 'vitest';
-import { createJobTracker, isStaleProcessing, STALE_PROCESSING_MS } from './enrichJobs.js';
+import { createJobTracker, isStaleProcessing, STALE_PROCESSING_MS, STALE_QUEUED_MS } from './enrichJobs.js';
 
 describe('isStaleProcessing', () => {
   const now = 1_000_000_000;
@@ -9,8 +9,15 @@ describe('isStaleProcessing', () => {
     expect(isStaleProcessing({ status: 'processing', createdAt: now - 1000 }, now)).toBe(false);
   });
 
-  it('is true once a processing record is older than the threshold', () => {
-    expect(isStaleProcessing({ status: 'processing', createdAt: now - STALE_PROCESSING_MS - 1 }, now)).toBe(true);
+  it('measures a running job from when it started, not from when it was accepted', () => {
+    const longQueueWait = { status: 'processing', createdAt: now - STALE_PROCESSING_MS - 60_000, startedAt: now - 1000 };
+    expect(isStaleProcessing(longQueueWait, now)).toBe(false);
+    expect(isStaleProcessing({ status: 'processing', createdAt: now - STALE_QUEUED_MS, startedAt: now - STALE_PROCESSING_MS - 1 }, now)).toBe(true);
+  });
+
+  it('gives a job that has not started the longer queue allowance', () => {
+    expect(isStaleProcessing({ status: 'processing', createdAt: now - STALE_PROCESSING_MS - 1 }, now)).toBe(false);
+    expect(isStaleProcessing({ status: 'processing', createdAt: now - STALE_QUEUED_MS - 1 }, now)).toBe(true);
   });
 
   it('ignores records that are not processing or have no timestamp', () => {
@@ -75,5 +82,57 @@ describe('createJobTracker', () => {
     expect(tracker.size()).toBe(0);
     expect(await tracker.failAll()).toBe(0);
     expect(persist).not.toHaveBeenCalled();
+  });
+});
+
+describe('createJobTracker drain', () => {
+  const job = (id) => ({ memoryId: id, userId: 'u1', requestId: `r-${id}` });
+
+  it('lets a job that finishes inside the grace period record its own result', async () => {
+    vi.useFakeTimers();
+    try {
+      const persist = vi.fn().mockResolvedValue();
+      const tracker = createJobTracker(persist);
+      const running = tracker.begin(job('a'));
+
+      const drained = tracker.drain(6000);
+      await vi.advanceTimersByTimeAsync(2000);
+      await running.settle('completed', { summary: 'done' });
+      running.end();
+
+      expect(await drained).toBe(0);
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveBeenCalledWith(job('a'), 'completed', { summary: 'done' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('marks jobs still unfinished after the grace period as failed', async () => {
+    vi.useFakeTimers();
+    try {
+      const persist = vi.fn().mockResolvedValue();
+      const tracker = createJobTracker(persist);
+      const quick = tracker.begin(job('quick'));
+      const hung = tracker.begin(job('hung'));
+
+      const drained = tracker.drain(6000);
+      await quick.settle('completed', null);
+      quick.end();
+      await vi.advanceTimersByTimeAsync(6000);
+
+      expect(await drained).toBe(1);
+      expect(persist).toHaveBeenCalledWith(job('hung'), 'failed', null);
+      // A result that arrives after the job was marked failed is not written.
+      await hung.settle('completed', { summary: 'late' });
+      expect(persist).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns at once when no jobs are held', async () => {
+    const tracker = createJobTracker(vi.fn());
+    expect(await tracker.drain(6000)).toBe(0);
   });
 });

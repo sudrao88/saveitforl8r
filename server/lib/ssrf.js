@@ -27,29 +27,58 @@ const isPrivateIpv4 = (ip) => {
   return false;
 };
 
-/** Pull an embedded IPv4 address out of an IPv4-mapped or NAT64 IPv6 address. */
-const embeddedIpv4 = (ip) => {
-  const prefix = ['::ffff:', '64:ff9b::'].find((p) => ip.startsWith(p));
-  if (!prefix) return null;
-  const rest = ip.slice(prefix.length);
-  if (net.isIPv4(rest)) return rest;
-  // Hex form, e.g. ::ffff:7f00:1 for 127.0.0.1
-  const groups = rest.split(':');
-  if (groups.length !== 2 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
-  const [hi, lo] = groups.map((g) => parseInt(g, 16));
-  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+/**
+ * Expand an IPv6 address to its eight 16-bit groups. Handles `::` and a
+ * dotted IPv4 tail (`::ffff:1.2.3.4`). Returns null if it can't be parsed.
+ */
+const expandIpv6 = (ip) => {
+  let text = ip;
+  const lastColon = text.lastIndexOf(':');
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    if (!net.isIPv4(tail)) return null;
+    const [a, b, c, d] = tail.split('.').map(Number);
+    text = `${text.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parse = (part) => (part === '' ? [] : part.split(':'));
+  const head = parse(halves[0]);
+  const rest = halves.length === 2 ? parse(halves[1]) : [];
+  const missing = 8 - head.length - rest.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...rest];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  return groups.map((g) => parseInt(g, 16));
 };
+
+const ipv4FromGroups = (hi, lo) => `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
 
 const isPrivateIpv6 = (rawIp) => {
   const ip = rawIp.toLowerCase().split('%')[0]; // drop any zone id
-  if (ip === '::' || ip === '::1') return true;
-  const v4 = embeddedIpv4(ip);
-  if (v4) return isPrivateIpv4(v4);
-  // An embedded-IPv4 prefix we couldn't decode: don't guess.
-  if (ip.startsWith('::ffff:') || ip.startsWith('64:ff9b:')) return true;
-  if (/^f[cd]/.test(ip)) return true; // unique local fc00::/7
-  if (/^fe[89ab]/.test(ip)) return true; // link-local fe80::/10
-  if (ip.startsWith('ff')) return true; // multicast
+  const g = expandIpv6(ip);
+  if (!g) return true; // can't read it: don't guess
+
+  // Forms that carry an IPv4 address: judge them by that address, since a
+  // gateway or dual-stack host may deliver the connection to it.
+  const firstFiveZero = g.slice(0, 5).every((x) => x === 0);
+  // ::a.b.c.d (IPv4-compatible; also covers :: and ::1) and ::ffff:a.b.c.d (IPv4-mapped)
+  if (firstFiveZero && (g[5] === 0 || g[5] === 0xffff)) return isPrivateIpv4(ipv4FromGroups(g[6], g[7]));
+  // ::ffff:0:a.b.c.d (IPv4-translated)
+  if (g.slice(0, 4).every((x) => x === 0) && g[4] === 0xffff && g[5] === 0) return isPrivateIpv4(ipv4FromGroups(g[6], g[7]));
+  // 64:ff9b::/96 (NAT64)
+  if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) return isPrivateIpv4(ipv4FromGroups(g[6], g[7]));
+  // 2002::/16 (6to4): the IPv4 address is the next 32 bits
+  if (g[0] === 0x2002) return isPrivateIpv4(ipv4FromGroups(g[1], g[2]));
+
+  if (g[0] === 0x64 && g[1] === 0xff9b) return true; // 64:ff9b:1::/48 local-use NAT64, and anything else under the prefix
+  if (g[0] === 0x2001 && g[1] === 0) return true; // 2001::/32 Teredo tunnels
+  if (g[0] === 0x2001 && g[1] === 0xdb8) return true; // documentation
+  if (g[0] === 0x100 && g.slice(1, 4).every((x) => x === 0)) return true; // 100::/64 discard
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // unique local fc00::/7
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((g[0] & 0xffc0) === 0xfec0) return true; // site-local fec0::/10 (deprecated)
+  if ((g[0] & 0xff00) === 0xff00) return true; // multicast
   return false;
 };
 

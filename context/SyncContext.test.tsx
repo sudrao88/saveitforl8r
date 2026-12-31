@@ -28,6 +28,7 @@ vi.mock('../services/platform', () => ({
 
 vi.mock('../services/storageService', () => ({
   getMemories: vi.fn().mockResolvedValue([]),
+  getMemory: vi.fn().mockResolvedValue(undefined),
   saveMemory: vi.fn().mockResolvedValue(undefined),
   deleteMemory: vi.fn().mockResolvedValue(undefined),
   normalizeMemory: vi.fn((memory: any) => memory),
@@ -1149,6 +1150,7 @@ describe('SyncContext', () => {
       });
 
       const edited = { id: 'edit-1', content: 'typed during sync', timestamp: 2000, tags: [] };
+      (storageService.getMemory as any).mockResolvedValue(edited);
       await act(async () => {
         await result.current.syncFile(edited as any);
       });
@@ -1161,6 +1163,74 @@ describe('SyncContext', () => {
       });
 
       expect(driveService.uploadFile).toHaveBeenCalledWith('edit-1.json', edited, undefined);
+    });
+
+    // Runs a full sync that blocks on the Drive listing, queues `queued` while
+    // it runs, sets what storage holds for the note afterwards, then lets the
+    // sync finish so the queue drains.
+    const syncWithQueuedNote = async (queued: any, storedAfterwards: any) => {
+      (storageService.getMemories as any).mockResolvedValue([]);
+      let releaseListing: (files: any[]) => void = () => {};
+      (driveService.listAllFiles as any).mockImplementation(
+        () => new Promise(resolve => { releaseListing = resolve; })
+      );
+      const { result } = renderHook(() => useSync(), { wrapper });
+      let syncPromise: Promise<void> = Promise.resolve();
+      await act(async () => {
+        syncPromise = result.current.sync();
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      await act(async () => {
+        await result.current.syncFile(queued);
+      });
+      (storageService.getMemory as any).mockResolvedValue(storedAfterwards);
+      await act(async () => {
+        releaseListing([]);
+        await syncPromise;
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    };
+
+    it('does not re-upload a queued note that the running sync removed', async () => {
+      await syncWithQueuedNote({ id: 'gone-1', content: 'queued copy', timestamp: 2000, tags: [] }, undefined);
+
+      expect(driveService.uploadFile).not.toHaveBeenCalled();
+    });
+
+    it('sends the stored version of a queued note, not the copy that was queued', async () => {
+      const queued = { id: 'edit-2', content: 'queued copy', timestamp: 2000, tags: [] };
+      const stored = { id: 'edit-2', content: 'newer stored copy', timestamp: 3000, tags: [] };
+      await syncWithQueuedNote(queued, stored);
+
+      expect(driveService.uploadFile).toHaveBeenCalledTimes(1);
+      expect(driveService.uploadFile).toHaveBeenCalledWith('edit-2.json', stored, undefined);
+    });
+
+    it('still clears Drive for a queued delete whose local copy is already gone', async () => {
+      await syncWithQueuedNote({ id: 'del-1', content: '', timestamp: 2000, tags: [], isDeleted: true }, undefined);
+
+      expect(driveService.uploadFile).not.toHaveBeenCalled();
+      expect(storageService.deleteMemory).toHaveBeenCalledWith('del-1');
+    });
+
+    it('keeps an undecryptable note out of the snapshot so its Drive copy is checked again', async () => {
+      mockStorageValues['gdrive_remote_snapshot'] = JSON.stringify({ 'bad-1': '2024-01-01T00:00:00Z', 'ok-1': '2024-01-01T00:00:00Z' });
+      mockStorageValues['gdrive_last_sync_time'] = '5000';
+      (storageService.getMemories as any).mockResolvedValue([
+        { id: 'bad-1', content: 'Error: Could not decrypt memory.', timestamp: 1000, tags: [], _decryptFailed: true },
+        { id: 'ok-1', content: 'fine', timestamp: 1000, tags: [] },
+      ]);
+      (driveService.listAllFiles as any).mockResolvedValue([
+        { id: 'f-1', name: 'bad-1.json', modifiedTime: '2024-02-02T00:00:00Z' }, // edited on another device
+        { id: 'f-2', name: 'ok-1.json', modifiedTime: '2024-01-01T00:00:00Z' },
+      ]);
+
+      const { result } = renderHook(() => useSync(), { wrapper });
+      await runSync(result);
+
+      const snapshot = JSON.parse(mockStorageValues['gdrive_remote_snapshot']);
+      expect(snapshot).not.toHaveProperty('bad-1');
+      expect(snapshot['ok-1']).toBe('2024-01-01T00:00:00Z');
     });
   });
 

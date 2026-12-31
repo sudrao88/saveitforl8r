@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef } from 'react';
 import { fetchPendingEnrichments } from '../services/geminiService';
 import { getMemory, saveMemory } from '../services/storageService';
 import { Attachment, isMemoryInFlight, LinkPreview, Memory } from '../types';
+import { isStaleResult } from '../utils/enrichmentResume';
+
+export { isStaleResult };
 
 /** Poll every 1s during the initial fast-polling tier. */
 const FAST_POLL_INTERVAL_MS = 1_000;
@@ -20,25 +23,6 @@ const FAST_POLL_TIER_MS = 15_000;
  * state, since the server may still be working or the Firestore record
  * just hasn't been written yet.
  */
-/**
- * True when a result belongs to an earlier submission of this memory than the
- * one in flight. The server keeps a memory's last result for days, so after an
- * edit or retry a poll can reach the server before the new request has
- * replaced it.
- * - Result carries a requestId: it must match the memory's.
- * - Result has none (written by an older server): trust it only once the server
- *   has acknowledged this submission ('processing'), since by then the server
- *   has replaced the old record.
- */
-export const isStaleResult = (
-  memory: Pick<Memory, 'enrichmentRequestId' | 'enrichmentStatus'>,
-  result: { requestId?: string } | undefined,
-): boolean => {
-  if (!memory.enrichmentRequestId) return false;
-  if (result?.requestId) return result.requestId !== memory.enrichmentRequestId;
-  return memory.enrichmentStatus !== 'processing';
-};
-
 export const applyEnrichmentResult = async (
   memory: Memory,
   result: { status: string; data?: any; requestId?: string } | undefined
@@ -199,7 +183,7 @@ export const useEnrichmentPolling = ({
    * Used on initial load and when coming back online. Returns the server's
    * answer per memory id (empty when the lookup failed).
    */
-  const recoverPending = useCallback(async (pendingMemories: Memory[]): Promise<Record<string, { status: string }>> => {
+  const recoverPending = useCallback(async (pendingMemories: Memory[]): Promise<Record<string, { status: string; requestId?: string }>> => {
     if (pendingMemories.length === 0) return {};
 
     try {
