@@ -30,6 +30,7 @@ import {
   resolvePlacesWithMaps,
 } from '../services/mapsGrounding.js';
 import { sendSilentPush } from '../lib/silentPush.js';
+import { createJobTracker, isStaleProcessing } from '../lib/enrichJobs.js';
 import {
   buildEmbeddingText,
   buildEmbeddingContent,
@@ -99,8 +100,9 @@ const groundLocations = async ({ ai, model, sanitized, groundedPlaces, detectedU
   }
 };
 
-export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter }) => {
+export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS, ENRICHMENT_COLLECTION, ENRICHMENT_TTL_MS, ENRICHMENT_FAILED_TTL_MS, aiLimiter, shutdownHooks }) => {
   const router = Router();
+
 
   // requestId identifies the submission this result belongs to. A result is
   // not written over a newer submission's record (e.g. the user edited the
@@ -136,6 +138,18 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
       console.error(`[Firestore] Failed to persist result for ${memoryId}:`, err.message);
     }
   };
+
+  // Jobs live only in this process's memory. When the instance is stopped,
+  // the ones still queued or running are marked failed so the client can
+  // retry them instead of waiting on a result that will never arrive.
+  const jobTracker = createJobTracker((job, status, result) =>
+    persistEnrichmentResult(job.memoryId, job.userId, status, result, job.requestId));
+  if (Array.isArray(shutdownHooks)) {
+    shutdownHooks.push(async () => {
+      const failed = await jobTracker.failAll();
+      if (failed > 0) console.warn(`[Enrich] Shut down with ${failed} unfinished job(s); marked them failed`);
+    });
+  }
 
   const enrichLimiter = rateLimit({
     windowMs: 60_000,
@@ -186,6 +200,9 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
 
       // Acknowledge receipt immediately
       res.json({ status: 'accepted' });
+
+      // settle() writes the job's final result, unless shutdown already marked it failed.
+      const { settle, end } = jobTracker.begin({ memoryId, userId: req.userId, requestId });
 
       // --- Background enrichment processing (concurrency-limited) ---
       aiLimiter.run(async () => {
@@ -262,8 +279,8 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
                 responseMimeType: 'application/json',
                 responseSchema: classificationSchema,
                 thinkingConfig: { thinkingBudget: 0 },
+                abortSignal: classifyController.signal,
               },
-              requestOptions: { signal: classifyController.signal },
             });
             clearTimeout(classifyTimeout);
             classification = JSON.parse(classifyResponse.text || '{}');
@@ -284,8 +301,8 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
                 responseMimeType: 'application/json',
                 responseSchema: classificationSchema,
                 thinkingConfig: { thinkingBudget: 0 },
+                abortSignal: classifyController.signal,
               },
-              requestOptions: { signal: classifyController.signal },
             });
             clearTimeout(classifyTimeout);
             classification = JSON.parse(classifyResponse.text || '{}');
@@ -324,7 +341,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
         const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
 
         try {
-          const config = { systemInstruction: systemPrompt, thinkingConfig: { thinkingBudget: 0 } };
+          const config = { systemInstruction: systemPrompt, thinkingConfig: { thinkingBudget: 0 }, abortSignal: controller.signal };
           if (tools.length > 0) config.tools = tools;
           const mapsToolConfig = useMaps ? buildMapsToolConfig(location) : undefined;
           if (mapsToolConfig) config.toolConfig = mapsToolConfig;
@@ -335,7 +352,6 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
               model: MODEL_NAME,
               contents: [{ role: 'user', parts }],
               config,
-              requestOptions: { signal: controller.signal },
             });
           } catch (mapsError) {
             // If the model rejects the Maps tool (or this tool combination),
@@ -349,7 +365,6 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
               model: MODEL_NAME,
               contents: [{ role: 'user', parts }],
               config,
-              requestOptions: { signal: controller.signal },
             });
           }
           clearTimeout(timeout);
@@ -401,7 +416,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
             console.error(`[Enrich] [${req.requestId}] Embedding failed (non-fatal):`, embedErr.message);
           }
 
-          persistEnrichmentResult(memoryId, req.userId, 'completed', sanitized, requestId);
+          await settle('completed', sanitized);
 
           // Schedule a delayed silent push (30s grace period)
           // If the client polls and retrieves the result within 30s, the push is unnecessary
@@ -432,14 +447,13 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           const fallbackSystemPrompt = hasUrls
             ? buildUrlEnrichmentSystemPrompt(tags, location, detectedUrls)
             : buildEnrichmentSystemPrompt(tags, location, text);
-          const fallbackConfig = { systemInstruction: fallbackSystemPrompt, thinkingConfig: { thinkingBudget: 0 } };
+          const fallbackConfig = { systemInstruction: fallbackSystemPrompt, thinkingConfig: { thinkingBudget: 0 }, abortSignal: fallbackController.signal };
           if (hasUrls) fallbackConfig.tools = [{ urlContext: {} }, { googleSearch: {} }];
 
           const response = await ai.models.generateContent({
             model: FALLBACK_MODEL_NAME,
             contents: [{ role: 'user', parts }],
             config: fallbackConfig,
-            requestOptions: { signal: fallbackController.signal },
           });
           clearTimeout(fallbackTimeout);
 
@@ -457,7 +471,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           // Attach OG preview images (from the parallel fetch started earlier)
           await attachOgPreviews(ogImagePromise, sanitizedFallback, req.requestId);
 
-          persistEnrichmentResult(memoryId, req.userId, 'completed', sanitizedFallback, requestId);
+          await settle('completed', sanitizedFallback);
 
           // Schedule a delayed silent push (30s grace period)
           setTimeout(async () => {
@@ -472,7 +486,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           }, 30_000);
         } catch (fallbackError) {
           console.error(`[Enrich] [${req.requestId}] Fallback also failed:`, fallbackError.message);
-          persistEnrichmentResult(memoryId, req.userId, 'failed', null, requestId);
+          await settle('failed', null);
         }
       } finally {
         // Clean up any files uploaded via Gemini File API (best-effort)
@@ -480,7 +494,12 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
           ai.files.delete({ name }).catch(() => {});
         }
       }
-      }).catch((err) => console.error(`[Enrich] Limiter error:`, err.message));
+      }).catch(async (err) => {
+        // The job never ran (queue full) or threw outside its own handling.
+        // Record the failure so the client stops waiting and offers a retry.
+        console.error(`[Enrich] [${req.requestId}] Job did not complete:`, err.message);
+        await settle('failed', null);
+      }).finally(end);
     }
   );
 
@@ -510,7 +529,7 @@ export const createEnrichRouter = ({ ai, db, MODEL_NAME, FALLBACK_MODEL_NAME, GE
 
           if (data.status === 'completed' && data.result) {
             results[memoryIds[i]] = { status: 'completed', data: data.result, ...(data.requestId ? { requestId: data.requestId } : {}) };
-          } else if (data.status === 'failed') {
+          } else if (data.status === 'failed' || isStaleProcessing(data)) {
             results[memoryIds[i]] = { status: 'failed', ...(data.requestId ? { requestId: data.requestId } : {}) };
           } else {
             results[memoryIds[i]] = { status: data.status || 'unknown' };

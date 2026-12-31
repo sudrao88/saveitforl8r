@@ -11,6 +11,7 @@ import {
   QUERY_SYSTEM_PROMPT,
   normalizeHistory,
 } from '../services/gemini.js';
+import { generateWithFallback } from '../lib/generateWithFallback.js';
 
 /** Sanitize parsed LLM query response to strip any injected HTML. */
 const sanitizeQueryResponse = (parsed) => {
@@ -22,6 +23,13 @@ const sanitizeQueryResponse = (parsed) => {
   }
   return parsed;
 };
+
+// Firebase Hosting drops a request after 60s, so the primary attempt and the
+// fallback share one budget that ends before that. The primary is cut short
+// enough to leave the fallback a useful amount of time.
+const QUERY_DEADLINE_MS = 50_000;
+const QUERY_PRIMARY_TIMEOUT_MS = 30_000;
+const QUERY_MIN_FALLBACK_MS = 5_000;
 
 export const createQueryRouter = ({ ai, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_TIMEOUT_MS }) => {
   const router = Router();
@@ -148,12 +156,10 @@ export const createQueryRouter = ({ ai, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_
 
         console.log(`[Query] [${req.requestId}] user=${req.userId} query="${query?.substring(0, 50)}" memories=${hasFileRef ? 'via-file-uri' : memories.length} history=${normalizedHistory.length}`);
 
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-
-        try {
-          const response = await ai.models.generateContent({
-            model: MODEL_NAME,
+        const { response, usedFallback } = await generateWithFallback(ai, {
+          primaryModel: MODEL_NAME,
+          fallbackModel: FALLBACK_MODEL_NAME,
+          request: {
             contents,
             config: {
               systemInstruction: QUERY_SYSTEM_PROMPT,
@@ -161,43 +167,16 @@ export const createQueryRouter = ({ ai, MODEL_NAME, FALLBACK_MODEL_NAME, GEMINI_
               responseSchema: queryResponseSchema,
               thinkingConfig: { thinkingBudget: 0 },
             },
-            requestOptions: { signal: controller.signal },
-          });
-          clearTimeout(timeout);
+          },
+          deadlineMs: QUERY_DEADLINE_MS,
+          primaryTimeoutMs: Math.min(QUERY_PRIMARY_TIMEOUT_MS, GEMINI_TIMEOUT_MS),
+          minFallbackMs: QUERY_MIN_FALLBACK_MS,
+          onPrimaryError: (err) => console.warn(`[Query] [${req.requestId}] Primary model failed: ${err.message}. Trying fallback…`),
+        });
 
-          const responseText = response.text || '{}';
-          console.log(`[Query] [${req.requestId}] Response length: ${responseText.length}`);
-          res.json(sanitizeQueryResponse(JSON.parse(responseText)));
-        } catch (apiError) {
-          clearTimeout(timeout);
-
-          // Fallback with alternate model
-          console.warn(`[Query] [${req.requestId}] Primary model failed: ${apiError.message}. Trying fallback…`);
-          const fbController = new AbortController();
-          const fbTimeout = setTimeout(() => fbController.abort(), GEMINI_TIMEOUT_MS);
-
-          try {
-            const fbResponse = await ai.models.generateContent({
-              model: FALLBACK_MODEL_NAME,
-              contents,
-              config: {
-                systemInstruction: QUERY_SYSTEM_PROMPT,
-                responseMimeType: 'application/json',
-                responseSchema: queryResponseSchema,
-                thinkingConfig: { thinkingBudget: 0 },
-              },
-              requestOptions: { signal: fbController.signal },
-            });
-            clearTimeout(fbTimeout);
-
-            const fbText = fbResponse.text || '{}';
-            console.log(`[Query] [${req.requestId}] Fallback response length: ${fbText.length}`);
-            return res.json(sanitizeQueryResponse(JSON.parse(fbText)));
-          } catch (fbError) {
-            clearTimeout(fbTimeout);
-            throw fbError;
-          }
-        }
+        const responseText = response.text || '{}';
+        console.log(`[Query] [${req.requestId}] ${usedFallback ? 'Fallback response' : 'Response'} length: ${responseText.length}`);
+        res.json(sanitizeQueryResponse(JSON.parse(responseText)));
       } catch (error) {
         console.error(`[Query] [${req.requestId}] Failed:`, error.message);
         res.status(500).json({ error: 'Query failed' });
