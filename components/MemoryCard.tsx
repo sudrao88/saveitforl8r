@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import ReactDOM from 'react-dom';
-import { Trash2, Loader2, Clock, ExternalLink, Star, ShoppingBag, Tv, BookOpen, RefreshCcw, WifiOff, CloudOff, FileText, Paperclip, MoreVertical, AlertTriangle, AlertCircle, LogIn, Maximize2, Eye, Pin, Pencil, Lightbulb, CircleCheck, UtensilsCrossed, ListOrdered, ThumbsUp, ThumbsDown, DollarSign, MapPin, CalendarDays, ClipboardList, MessageSquare, Users, Mic, Code, Heart, Scale, GraduationCap, Briefcase, Music, Film, BookOpenCheck, Bookmark, Phone, Mail, ScrollText, Tag, Clock3, Flame, Quote, Hourglass, Sparkles, Calculator, CheckSquare, Square, Map as MapIcon, Hash } from 'lucide-react';
+import { Trash2, Loader2, Clock, ExternalLink, Star, ShoppingBag, Tv, BookOpen, RefreshCcw, WifiOff, CloudOff, FileText, MoreVertical, AlertTriangle, AlertCircle, LogIn, Maximize2, Pin, Pencil, Lightbulb, CircleCheck, UtensilsCrossed, ListOrdered, ThumbsUp, ThumbsDown, DollarSign, MapPin, CalendarDays, ClipboardList, MessageSquare, Users, Mic, Code, Heart, Scale, GraduationCap, Briefcase, Music, Film, BookOpenCheck, Bookmark, Phone, Mail, ScrollText, Tag, Clock3, Flame, Quote, Hourglass, Sparkles, Calculator, CheckSquare, Square, Map as MapIcon, Hash } from 'lucide-react';
 import { Memory, Attachment, UploadProgress, CalendarEvent, TodoItem, Moment, isMemoryInFlight, isMemoryFailed } from '../types.ts';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { FALLBACK_MOMENT_EMOJI } from './MomentBubble';
 import { btn, card, chip, confirm, menu, overlay, text } from '../styles/design-system';
-import { downloadDataUri } from '../services/downloadService';
+import AttachmentPreview from './AttachmentPreview';
 import { ChecklistDisplay, parseChecklistFromHtml, serializeChecklistToHtml, cascadeToggle } from './ChecklistItems';
 import RecipeCalculatorDialog from './RecipeCalculatorDialog';
 import PlacesMapSheet from './PlacesMapSheet';
@@ -477,6 +477,7 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
     : (hasLegacyImage ? [{ id: 'legacy', data: memory.image!, name: 'Image', type: 'image', mimeType: 'image/jpeg' } as Attachment] : []);
   
   const documents = memory.attachments?.filter(a => a.type === 'file') || [];
+  const previewAttachments = [...displayImages, ...documents];
 
   // Calendar events and to-do items created from this note. Without the
   // open handler the links would render as dead buttons, so treat the
@@ -588,38 +589,13 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
             </div>
         )}
 
-        {/* Image Preview — show skeleton placeholder while attachments are deferred */}
-        {displayImages.length > 0 && memory._attachmentsDeferred ? (
-            <div className={`relative overflow-hidden rounded-t-(--radius-xl) bg-(--color-surface-overlay)/50 aspect-video sm:aspect-[2/1] flex items-center justify-center`}>
-                <Loader2 size={24} className="text-(--color-text-tertiary) animate-spin" />
-                {displayImages.length > 1 && (
-                  <div className="absolute bottom-2 right-2 bg-black/60 text-(--color-text-primary) text-xs font-medium px-2 py-0.5 rounded-full backdrop-blur-md">
-                      {displayImages.length} files loading...
-                  </div>
-                )}
-            </div>
-        ) : displayImages.length > 0 ? (
-            <div
-                className={`relative overflow-hidden rounded-t-(--radius-xl) bg-(--color-surface-overlay)/50 group/image cursor-zoom-in aspect-video sm:aspect-[2/1] ${isDialog ? 'max-h-[50vh]' : ''}`}
-                onClick={(e) => { e.stopPropagation(); onViewAttachment?.(displayImages[0], [...displayImages, ...documents]); }}
-            >
-                <img
-                    src={displayImages[0].data}
-                    alt="User content"
-                    loading="lazy"
-                    className="w-full h-full object-cover transition-transform duration-(--duration-slow) group-hover/image:scale-105"
-                />
-                <div className="absolute inset-0 bg-black/20 opacity-0 group-hover/image:opacity-100 transition-opacity flex items-center justify-center">
-                    <Maximize2 className="text-(--color-text-primary)" size={24} />
-                </div>
-                {displayImages.length > 1 && (
-                  <div className="absolute bottom-2 right-2 bg-black/60 text-(--color-text-primary) text-xs font-medium px-2 py-0.5 rounded-full backdrop-blur-md">
-                      +{displayImages.length - 1}
-                  </div>
-                )}
-            </div>
-        ) : null}
-        
+        <AttachmentPreview
+            attachments={previewAttachments}
+            isLoading={memory._attachmentsDeferred}
+            isDialog={isDialog}
+            onView={onViewAttachment}
+        />
+
         <div className="p-5 flex-1 flex flex-col">
           {/* Header */}
           <div className="flex items-center justify-between mb-3">
@@ -1049,37 +1025,6 @@ const MemoryCard: React.FC<MemoryCardProps> = ({ memory, onDelete, onRetry, onUp
                     </div>
                 );
             })()}
-
-            {/* Documents */}
-            {documents.length > 0 && !memory._attachmentsDeferred && (
-                <div className="flex flex-col gap-1.5 pt-1">
-                    {documents.map((doc) => (
-                        <div
-                            key={doc.id}
-                            onClick={(e) => { e.stopPropagation(); onViewAttachment?.(doc, [...displayImages, ...documents]); }}
-                            className="flex items-center gap-2 p-3 rounded-(--radius-xl) bg-(--color-surface-overlay)/30 border border-(--color-border-subtle) hover:bg-(--color-surface-raised)/50 transition-colors cursor-pointer group/doc active:scale-[0.98]"
-                        >
-                            <FileText size={16} className="text-(--color-text-tertiary) group-hover/doc:text-(--color-accent)" />
-                            <span className="text-sm text-(--color-text-secondary) truncate flex-1 group-hover/doc:text-(--color-text-primary)">{doc.name}</span>
-                            <div className="flex items-center gap-2">
-                                <Eye size={16} className="text-(--color-text-tertiary) opacity-0 group-hover/doc:opacity-100" />
-                                <button
-                                    onClick={async e => { e.stopPropagation(); if (doc.data) { try { await downloadDataUri(doc.data, doc.name, doc.mimeType); } catch (err) { console.error('Download failed:', err); } } }}
-                                    className="p-2 -m-2 text-(--color-text-tertiary) hover:text-(--color-text-primary) transition-colors"
-                                >
-                                    <Paperclip size={16} />
-                                </button>
-                            </div>
-                        </div>
-                    ))}
-                </div>
-            )}
-            {documents.length > 0 && memory._attachmentsDeferred && (
-                <div className="flex items-center gap-2 p-3 rounded-(--radius-xl) bg-(--color-surface-overlay)/30 border border-(--color-border-subtle)">
-                    <Loader2 size={16} className="text-(--color-text-tertiary) animate-spin" />
-                    <span className="text-sm text-(--color-text-tertiary)">{documents.length} document{documents.length > 1 ? 's' : ''} loading...</span>
-                </div>
-            )}
 
             {/* Confirmation Dialog */}
             {isConfirming && (

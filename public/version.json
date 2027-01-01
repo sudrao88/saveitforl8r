@@ -1,7 +1,7 @@
 {
-  "version": "saveitforl8r-v169",
-  "buildNumber": 169,
-  "buildDate": "2026-12-31T18:27:42.569Z",
+  "version": "saveitforl8r-v170",
+  "buildNumber": 170,
+  "buildDate": "2027-01-01T12:50:42.000Z",
   "minNativeVersion": "1.0.0",
-  "changelog": "Tidier note cards. Tags are now behind a # button, and the more options menu sits at the end of the same row."
+  "changelog": "PDFs and other files now show as a full-width preview at the top of a note, just like images."
 }
